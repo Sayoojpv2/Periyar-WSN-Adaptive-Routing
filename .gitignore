@@ -1,19 +1,28 @@
-# Input dataset: not redistributed (see data/README.md); place your own copy at data/consdata.xlsx
-data/consdata.xlsx
+# Restricted local inputs
+/data/input/
+*.xlsx
+*.xls
+*.xlsm
+*.xlsb
 
-# MATLAB autosave, editor and build artefacts
+# Generated experiments
+/runs/
+/results/*
+!/results/results.mat
+!/results/analysis/
+!/results/results.checkpoints/
+/results/results.checkpoints/*
+!/results/results.checkpoints/seed_4[2-6].mat
+
+# MATLAB generated files and local logs
 *.asv
 *.m~
 *.autosave
 slprj/
 codegen/
 *.mex*
-
-# Logs and temporary files
 *.log
 *.tmp
-
-# Operating-system files
 Thumbs.db
 desktop.ini
 .DS_Store

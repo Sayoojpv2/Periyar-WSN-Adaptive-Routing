@@ -65,7 +65,6 @@ function res = RL_LEACH(wsn_env, ~, success_history, seed, app_workload, rl_mode
     G = true(1, numNodes); 
     m_chCount = zeros(1, ar);
     
-    R_bit = 250e3; T_proc = 0.005; c = 3e8;
     FND = NaN; HND = NaN; LND = NaN;
     
     for r = 1:ar
@@ -218,9 +217,12 @@ function res = RL_LEACH(wsn_env, ~, success_history, seed, app_workload, rl_mode
         % Member Phase
         for i = 1:numNodes
             if is_alive(i) && ~is_CH(i) && node_reports(i) > 0
-                min_d = inf; best_ch = ch_idx(1);
-                for j = 1:length(ch_idx)
-                    ch = ch_idx(j);
+                liveHeads = ch_idx(is_alive(ch_idx) & E_residual(ch_idx)>0);
+                % No reassignment outside the elected set. With no surviving
+                % head, the generated source reports remain unattempted.
+                if isempty(liveHeads), continue; end
+                min_d = inf; best_ch = liveHeads(1);
+                for ch = liveHeads
                     d = sqrt((wsn_env.X(i)-wsn_env.X(ch))^2 + (wsn_env.Y(i)-wsn_env.Y(ch))^2);
                     if d < min_d
                         min_d = d; best_ch = ch;
@@ -241,8 +243,8 @@ function res = RL_LEACH(wsn_env, ~, success_history, seed, app_workload, rl_mode
                             E_residual(best_ch) = E_residual(best_ch) - E_rx;
                             rx_e_round = rx_e_round + E_rx;
                             node_reports(best_ch) = node_reports(best_ch) + reps_i;
-                            hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d / c);
-                            report_delays(best_ch) = report_delays(best_ch) + reps_i * hop_delay;
+                            hopSeconds = hop_delay(wsn_env.packetSize * reps_i, d, wsn_env);
+                            report_delays(best_ch) = report_delays(best_ch) + reps_i * hopSeconds;
                         else
                             % CH unable to afford reception: retains energy, operationally dead
                             is_alive(best_ch) = false;
@@ -290,8 +292,8 @@ function res = RL_LEACH(wsn_env, ~, success_history, seed, app_workload, rl_mode
                             node_unattempted(i) = 0;
                             if succ_matrix(i, numNodes+1)
                                 del_this_round = del_this_round + reports_carried;
-                                hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d_bs / c);
-                                delay_sum_this_round = delay_sum_this_round + report_delays(i) + reports_carried * hop_delay;
+                                hopSeconds = hop_delay(wsn_env.packetSize * reports_carried, d_bs, wsn_env);
+                                delay_sum_this_round = delay_sum_this_round + report_delays(i) + reports_carried * hopSeconds;
                             else
                                 lost_this_round = lost_this_round + reports_carried;
                             end
@@ -398,21 +400,13 @@ function res = RL_LEACH(wsn_env, ~, success_history, seed, app_workload, rl_mode
     res.totalLostInTransitReports = sum(m_lost(~isnan(m_lost)));
     
     % Metric Definitions (Prompt Section 13)
-    % A. Scheduled PDR: delivered / scheduled
-    res.scheduledPDR = (res.totalDeliveredReports / max(1, res.totalScheduledReports)) * 100;
-    % B. Source-available delivery ratio: delivered / source_available
-    res.sourceAvailableDeliveryRatio = (res.totalDeliveredReports / max(1, res.totalSourceAvailableReports)) * 100;
     % C. Transmission success ratio: delivered / transmitted
     res.transmissionSuccessRatio = (res.totalDeliveredReports / max(1, res.totalTransmittedReports)) * 100;
     
     % Backward compatibility mappings
     res.generatedSourceReports = m_source_avail;
     res.deliveredSourceReports = m_del;
-    m_pdr = m_del ./ max(1, m_source_avail);
-    m_pdr(isnan(m_alive)) = NaN;
-    res.sourceReportPDR = m_pdr;
     res.totalGeneratedReports = res.totalSourceAvailableReports;
-    res.applicationPDR = res.scheduledPDR;
     
     res.averageEndToEndDelay = m_delay;
     res.routingEnergyConsumedThisRound = m_routingEnergy;

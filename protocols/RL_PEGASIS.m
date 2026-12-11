@@ -2,7 +2,9 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
 % Energy-audit options: behaviour is the plain protocol's unless ea.chargeFailedRx or
 % ea.singleLeaderAggregation is true (see eaDefaults); adds a per-node energy ledger (res.energyLedger).
 %RL_PEGASIS PEGASIS with RL leader selection without forced rotation.
-% Parent: protocols/PEGASIS.m (unchanged). Everything is the parent's code except the leader:
+% Chain, packet accounting, and failure rules follow PEGASIS.m. The active policies only select the leader.
+% The published report-preserving mode uses the causal Efficiency forecast.
+% Legacy is the original V2/V3 36-state contextual bandit:
 %   PEGASIS: leader = chain(mod(r-1, chain length) + 1), i.e. every node leads once per cycle;
 %   RL-PEGASIS: epsilon-greedy over the learned value V(s) of the live chain nodes (shared table, 36
 %            states: BS-distance band x E/E_avg band x longer-branch length 1-2, 3-5, >=6 hops).
@@ -22,7 +24,22 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
     cfg = struct('variant', 'RL-PEGASIS', 'mode', rl_mode, 'alpha', 0.10, 'epsilonInitial', 0.20, 'epsilonDecayPerRound', 0.99, ...
         'epsilonMinimum', 0.02, 'vInit', 0.6, 'energyGuard', 0, 'useEnergyReward', true, 'rngSeed', 500000 + seed, ...
         'energyBudgetJ', wsn_env.numNodes * wsn_env.initialEnergy / (numel(app_workload.sensing_nodes) * wsn_env.budgetHorizonRounds));
+    cfg.auditTrace=false;
+    if nargin<8 || isempty(ea), ea=struct(); end
+    ea=eaDefaults(ea);
+    cfg.leaderPolicy='legacy';
+    if ea.reportPreservingPackets && ea.singleLeaderAggregation && ~ea.chargeFailedRx
+        cfg.leaderPolicy='efficiency';
+    end
     for f = fieldnames(opts)', cfg.(f{1}) = opts.(f{1}); end
+    assert(ismember(cfg.leaderPolicy,{'legacy','budget','pressure','reserve','balance','guarded','efficiency','shield','lateReserve'}), ...
+        'Unknown leader policy.');
+    usesForecast=rl_enabled && ismember(cfg.leaderPolicy,{'reserve','balance','guarded','efficiency','shield','lateReserve'});
+    if usesForecast
+        forecastValue=zeros(36,1);
+        recentLeads=zeros(1,wsn_env.numNodes);
+        forecastStream=RandStream('mt19937ar','Seed',600000+seed);
+    end
     rl_stream = RandStream('mt19937ar', 'Seed', cfg.rngSeed);
     rl_V = cfg.vInit * ones(36, 1);
     rl_log = cell(1, wsn_env.numRounds);     % [round leader state explored nCandidates parentLeader reward VBefore]
@@ -58,14 +75,25 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
     m_externalFailureEnergy = zeros(1, ar);
     m_energyStdDev = zeros(1, ar);
     
-    R_bit = 250e3; T_proc = 0.005; c = 3e8;
     FND = NaN; HND = NaN; LND = NaN;
     
-    if ~exist('ea', 'var') || isempty(ea), ea = struct(); end
-    ea = eaDefaults(ea);
+    ea.auditTrace=cfg.auditTrace;
+    if ~strcmp(cfg.leaderPolicy,'legacy')
+        assert(ea.reportPreservingPackets && ea.singleLeaderAggregation && ~ea.chargeFailedRx, ...
+            'Revised leader policies assume the published shared chain accounting.');
+    end
     led = struct('txChainJ', zeros(1, numNodes), 'txBSJ', zeros(1, numNodes), 'rxJ', zeros(1, numNodes), 'aggJ', zeros(1, numNodes), 'nTx', zeros(1, numNodes), 'nTxBS', zeros(1, numNodes), 'nRx', zeros(1, numNodes), 'nRxFailed', zeros(1, numNodes), 'nLinkFail', zeros(1, numNodes), 'reportsForwarded', zeros(1, numNodes), 'nLead', zeros(1, numNodes), 'nTxFail', zeros(1, numNodes), 'nBSFail', zeros(1, numNodes), 'nGenerated', zeros(1, numNodes)); ledHist = cell(1, wsn_env.numRounds);
+    if cfg.auditTrace
+        led.failure=zeros(numNodes,4); % role, remaining J, required J, reports
+        trace.leader=zeros(ar,1); trace.leaderStartJ=nan(ar,1);
+        trace.leaderDistanceM=nan(ar,1); trace.reportsAtLeader=zeros(ar,1);
+        trace.requiredSinkJ=nan(ar,1); trace.energyBeforeSinkJ=nan(ar,1);
+        trace.chainLength=zeros(ar,1); trace.offeredAtLiveNodes=zeros(ar,1);
+        trace.edgeMeters=zeros(ar,1); trace.firstFailure=zeros(numNodes,5);
+    end
     chain = buildChain(wsn_env, is_alive);
     last_alive = is_alive;
+    if usesForecast, link=forecastLinks(chain,wsn_env); end
     
     for r = 1:ar
         % Natural baseline evaluation - no artificial node failure
@@ -74,6 +102,7 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
         is_alive = is_alive & (E_residual > 0) & ~has_failed;
         num_alive = sum(is_alive);
         energy_start = sum(E_residual);
+        aliveAtStart=is_alive;
         
         if num_alive == 0
             if isnan(LND); LND = r-1; end
@@ -92,10 +121,10 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
         if any(is_alive ~= last_alive)
             chain = buildChain(wsn_env, is_alive);
             last_alive = is_alive;
+            if usesForecast, link=forecastLinks(chain,wsn_env); end
         end
         
         % Fetch identical common environment realization (channel outcomes are read only after a frame is paid for)
-        succ_matrix = success_history(:,:,r);
         
         % Workload determination & Lifecycle Accounting
         if use_app_workload
@@ -168,13 +197,58 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
             if cfg.energyGuard > 0
                 ok = E_residual(chain) >= cfg.energyGuard * mean(E_residual(chain)); if any(ok), cands = chain(ok); end
             end
-            cs = pegasisStates(chain, cands, wsn_env, E_residual); v = rl_V(cs)';
+            if usesForecast || strcmp(cfg.leaderPolicy,'legacy')
+                cs = pegasisStates(chain,cands,wsn_env,E_residual); v = rl_V(cs)';
+            else
+                [cands,pressure]=pegasis_leader_budget(chain,node_reports,E_residual,wsn_env,cfg.leaderPolicy);
+                cs=pegasisStates(chain,cands,wsn_env,E_residual);
+                v=rl_V(cs).'-pressure;
+            end
             explored = rand(rl_stream) < epsilon;
             if explored, k = randi(rl_stream, numel(cands)); else, best = find(v == max(v)); k = best(randi(rl_stream, numel(best))); end
-            leader = cands(k); leader_idx_in_chain = find(chain == leader, 1);
+            leader=cands(k);
+            updateForecast=false;
+            if usesForecast
+                m=pegasis_leader_forecast(chain,node_reports,E_residual,link);
+                ownCost=max(m.headCost,link.sink);
+                allowance=E_residual(chain)./ownCost;
+                head= find(chain==leader,1);
+                allowed=true(size(chain));
+                choiceStream=rl_stream;
+                switch cfg.leaderPolicy
+                    case 'lateReserve'
+                        % Protect late duty only when an alternative reduces predicted failures.
+                        allowed=m.failures<=m.failures(head)-0.10 & m.goodput>=0.50*m.goodput(head);
+                        updateForecast=numel(chain)<=wsn_env.numNodes/2+2 && m.headRisk(head)>0.10 ...
+                            && any(allowed);
+                        choiceStream=forecastStream;
+                    case 'guarded'
+                        updateForecast=m.headRisk(head)>0.10 || allowance(head)<4;
+                    case 'shield'
+                        updateForecast=m.headRisk(head)>0.15 || allowance(head)<2;
+                    otherwise
+                        updateForecast=true;
+                end
+                if updateForecast
+                    [leader,state,explored,score]=forecastChoice(chain,allowance,m,recentLeads, ...
+                        link,forecastValue,source_avail_this_round,cfg,epsilon,choiceStream,allowed);
+                    head=find(chain==leader,1);
+                    cands=chain; k=head; cs(k)=state; v(k)=score;
+                end
+                recentLeads(chain)=0.90*recentLeads(chain);
+                recentLeads(leader)=recentLeads(leader)+0.10;
+            end
+            leader_idx_in_chain = find(chain == leader, 1);
             rl_log{r} = [r, leader, cs(k), double(explored), numel(cands), parent_leader, NaN, v(k)];
         end
         
+        if cfg.auditTrace
+            trace.leader(r)=leader; trace.leaderStartJ(r)=E_residual(leader);
+            trace.leaderDistanceM(r)=hypot(wsn_env.X(leader)-wsn_env.BS_X,wsn_env.Y(leader)-wsn_env.BS_Y);
+            trace.chainLength(r)=numel(chain); trace.offeredAtLiveNodes(r)=source_avail_this_round;
+            trace.edgeMeters(r)=sum(hypot(diff(wsn_env.X(chain)),diff(wsn_env.Y(chain))));
+        end
+        succ_matrix = success_history(:,:,r);
         led.nLead(leader) = led.nLead(leader) + 1;
         report_delays = zeros(1, numNodes);
         
@@ -184,7 +258,7 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
             if is_alive(curr) && is_alive(next_hop)
                 [E_residual, node_reports, node_unattempted, report_delays, is_alive, te, re, ae, att, packets, lost, led] = passToken(...
                     curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, ...
-                    wsn_env, succ_matrix, R_bit, T_proc, c, is_alive, ea, led);
+                    wsn_env, succ_matrix, is_alive, ea, led);
                 tx_e_round=tx_e_round+te; rx_e_round=rx_e_round+re; agg_e_round=agg_e_round+ae;
                 tx_attempts_this_round=tx_attempts_this_round+att; tx_packets_this_round=tx_packets_this_round+packets;
                 lost_this_round=lost_this_round+lost;
@@ -197,13 +271,16 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
             if is_alive(curr) && is_alive(next_hop)
                 [E_residual, node_reports, node_unattempted, report_delays, is_alive, te, re, ae, att, packets, lost, led] = passToken(...
                     curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, ...
-                    wsn_env, succ_matrix, R_bit, T_proc, c, is_alive, ea, led);
+                    wsn_env, succ_matrix, is_alive, ea, led);
                 tx_e_round=tx_e_round+te; rx_e_round=rx_e_round+re; agg_e_round=agg_e_round+ae;
                 tx_attempts_this_round=tx_attempts_this_round+att; tx_packets_this_round=tx_packets_this_round+packets;
                 lost_this_round=lost_this_round+lost;
             end
         end
         
+        if cfg.auditTrace
+            trace.reportsAtLeader(r)=node_reports(leader); trace.energyBeforeSinkJ(r)=E_residual(leader);
+        end
         del_this_round = 0; delay_sum_this_round = 0;
         if is_alive(leader)
             reports_carried = node_reports(leader);
@@ -213,7 +290,9 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
                     E_residual(leader) = E_residual(leader) - E_agg;
                     agg_e_round = agg_e_round + E_agg; led.aggJ(leader) = led.aggJ(leader) + E_agg;
                     d_bs = sqrt((wsn_env.X(leader)-wsn_env.BS_X)^2 + (wsn_env.Y(leader)-wsn_env.BS_Y)^2);
-                    E_tx = tx_energy(wsn_env.packetSize * (1 + ea.reportPreservingPackets * (reports_carried - 1)), d_bs, wsn_env);
+                    bits = wsn_env.packetSize * (1 + ea.reportPreservingPackets * (reports_carried - 1));
+                    E_tx = tx_energy(bits, d_bs, wsn_env);
+                    if cfg.auditTrace, trace.requiredSinkJ(r)=E_tx; end
                     if E_residual(leader) >= E_tx
                         E_residual(leader) = E_residual(leader) - E_tx;
                         tx_e_round = tx_e_round + E_tx; tx_packets_this_round = tx_packets_this_round + 1; led.txBSJ(leader) = led.txBSJ(leader) + E_tx; led.nTxBS(leader) = led.nTxBS(leader) + 1;
@@ -222,8 +301,8 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
                         led.nBSFail(leader) = led.nBSFail(leader) + ~succ_matrix(leader, numNodes+1);   % counts failed BS frames
                         if succ_matrix(leader, numNodes+1)
                             del_this_round = del_this_round + reports_carried;
-                            hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d_bs / c);
-                            delay_sum_this_round = delay_sum_this_round + report_delays(leader) + reports_carried * hop_delay;
+                            hopSeconds = hop_delay(bits, d_bs, wsn_env);
+                            delay_sum_this_round = delay_sum_this_round + report_delays(leader) + reports_carried * hopSeconds;
                         else
                             lost_this_round = lost_this_round + reports_carried;
                         end
@@ -231,12 +310,14 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
                         % If BS link fails, reports are lost in transit
                     else
                         % Leader cannot afford BS TX: retains energy, operationally dead
+                        if cfg.auditTrace, led.failure(leader,:)=[3,E_residual(leader),E_tx,reports_carried]; end
                         is_alive(leader) = false;
                         lost_this_round = lost_this_round + reports_carried - node_unattempted(leader);
                         node_reports(leader) = node_unattempted(leader);
                     end
                 else
                     % Leader cannot afford Aggregation: retains energy, operationally dead
+                    if cfg.auditTrace, led.failure(leader,:)=[4,E_residual(leader),E_agg,reports_carried]; end
                     is_alive(leader) = false;
                     lost_this_round = lost_this_round + reports_carried - node_unattempted(leader);
                     node_reports(leader) = node_unattempted(leader);
@@ -269,6 +350,13 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
         assert(all(E_residual <= wsn_env.initialEnergy + 1e-12), 'Residual energy cannot exceed initial energy');
         
         is_alive = is_alive & (E_residual > 0) & ~has_failed;
+        if cfg.auditTrace
+            for lostNode=find(aliveAtStart & ~is_alive)
+                detail=led.failure(lostNode,:);
+                if detail(1)==0, detail=[6,E_residual(lostNode),0,0]; end
+                trace.firstFailure(lostNode,:)=[r,detail];
+            end
+        end
         energy_end = sum(E_residual);
         actual_expended = tx_e_round + rx_e_round + agg_e_round;
         assert(actual_expended >= 0 && abs((energy_start - energy_end) - actual_expended) <= 1e-10, ...
@@ -276,7 +364,18 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
         assert(energy_end <= energy_start + 1e-12, 'Total physical residual energy cannot increase');
         if rl_enabled
             R_round = rlRoundReward(del_this_round, source_avail_this_round, actual_expended, cfg);
-            s = rl_log{r}(3); rl_V(s) = rl_V(s) + cfg.alpha * (R_round - rl_V(s)); rl_log{r}(7) = R_round;
+            s = rl_log{r}(3);
+            if updateForecast
+                h=leader_idx_in_chain;
+                expected=forecastReward(m.goodput(h),source_avail_this_round,m.totalCost(h),cfg);
+                deaths=num_alive-nnz(is_alive);
+                actual=forecastReward(del_this_round,source_avail_this_round,actual_expended,cfg);
+                residual=actual-expected-0.35*(deaths-m.failures(h));
+                forecastValue(s)=forecastValue(s)+cfg.alpha*(max(-1,min(1,residual))-forecastValue(s));
+            else
+                rl_V(s)=rl_V(s)+cfg.alpha*(R_round-rl_V(s));
+            end
+            rl_log{r}(7)=R_round;
         end
         
         m_alive(r) = sum(is_alive);
@@ -333,21 +432,13 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
     res.totalLostInTransitReports = sum(m_lost(~isnan(m_lost)));
     
     % Metric Definitions (Prompt Section 13)
-    % A. Scheduled PDR: delivered / scheduled
-    res.scheduledPDR = (res.totalDeliveredReports / max(1, res.totalScheduledReports)) * 100;
-    % B. Source-available delivery ratio: delivered / source_available
-    res.sourceAvailableDeliveryRatio = (res.totalDeliveredReports / max(1, res.totalSourceAvailableReports)) * 100;
     % C. Transmission success ratio: delivered / transmitted
     res.transmissionSuccessRatio = (res.totalDeliveredReports / max(1, res.totalTransmittedReports)) * 100;
     
     % Backward compatibility mappings
     res.generatedSourceReports = m_source_avail;
     res.deliveredSourceReports = m_del;
-    m_pdr = m_del ./ max(1, m_source_avail);
-    m_pdr(isnan(m_alive)) = NaN;
-    res.sourceReportPDR = m_pdr;
     res.totalGeneratedReports = res.totalSourceAvailableReports;
-    res.applicationPDR = res.scheduledPDR;
     
     res.averageEndToEndDelay = m_delay;
     res.routingEnergyConsumedThisRound = m_routingEnergy;
@@ -359,8 +450,60 @@ function res = RL_PEGASIS(wsn_env, ~, success_history, seed, app_workload, rl_mo
     res.maxResidualEnergy = max(E_residual);
     res.energyLedger = led; res.energyAuditOptions = ea; res.energyLedgerHistory = ledHist;
     res.rlConfig = cfg; res.rlV = rl_V; res.epsilonHistory = m_epsilon;
+    if cfg.auditTrace, res.auditTrace=trace; end
+    if usesForecast, res.forecastValue=forecastValue; end
     res.rlDecisionLog = vertcat(rl_log{:});
     res.rlDecisionLogColumns = {'round', 'leader', 'state', 'explored', 'nCandidates', 'parentLeader', 'reward', 'VBefore'};
+end
+
+function link=forecastLinks(chain,env)
+    x=env.X(chain); y=env.Y(chain);
+    edge=hypot(diff(x),diff(y));
+    sink=hypot(x-env.BS_X,y-env.BS_Y);
+    link.edge=arrayfun(@(d) tx_energy(env.packetSize,d,env),edge);
+    link.sink=arrayfun(@(d) tx_energy(env.packetSize,d,env),sink);
+    link.edgePrior=distancePrior(edge,env.riverLength*0.8);
+    link.sinkPrior=distancePrior(sink,env.riverLength*1.2);
+    link.sinkBand=1+(sink>=env.d0)+(sink>=2*env.d0)+(sink>=3*env.d0);
+    link.rxFuse=rx_energy(env.packetSize,env)+env.packetSize*env.E_DA;
+end
+
+function p=distancePrior(distance,scale)
+% Mean of the clipped uniform perturbation in generate_scenario.
+    lo=1-distance/scale-0.15;
+    hi=lo+0.30;
+    excess=@(bound) (max(hi-bound,0).^2-max(lo-bound,0).^2)/0.60;
+    p=0.10+excess(0.10)-excess(0.95);
+end
+
+function [leader,state,explored,best]=forecastChoice(chain,allowance,m,recent,link,values,offered,cfg,epsilon,stream,allowed)
+    reserveBand=1+(allowance>=4)+(allowance>=12);
+    liveBand=1+(numel(chain)>4)+(numel(chain)>8);
+    states=link.sinkBand+4*(reserveBand-1)+12*(liveBand-1);
+    quality=forecastReward(m.goodput,offered,m.totalCost,cfg);
+    pressure=0.14; repetition=0.035;
+    if strcmp(cfg.leaderPolicy,'balance'), pressure=0.32; repetition=0.08; end
+    score=quality-0.35*m.failures-pressure*m.pressure-repetition*recent(chain)+0.30*values(states)';
+    if ismember(cfg.leaderPolicy,{'shield','lateReserve'})
+        score=quality-0.65*m.failures-0.12*m.pressure-0.025*recent(chain)+0.15*values(states)';
+    end
+    score(~allowed)=-Inf;
+    % Exploration stays near credible choices and never uses current-channel outcomes.
+    explored=rand(stream)<epsilon;
+    if explored, choices=find(score>=max(score)-0.05); else, choices=find(score==max(score)); end
+    selected=choices(randi(stream,numel(choices)));
+    leader=chain(selected); state=states(selected); best=score(selected);
+end
+
+function value=forecastReward(delivered,offered,cost,cfg)
+    deliveredFraction=delivered/offered;
+    value=deliveredFraction./(1+cost/(offered*cfg.energyBudgetJ));
+    if ismember(cfg.leaderPolicy,{'efficiency','shield','lateReserve'})
+        % Stabilize the efficiency utility at zero and retain a separate delivery term.
+        equivalentReports=(cost+cfg.energyBudgetJ/4)/(2*cfg.energyBudgetJ);
+        efficiency=delivered./(delivered+equivalentReports);
+        value=0.25*deliveredFraction+0.75*efficiency;
+    end
 end
 
 function s = pegasisStates(chain, cands, env, E)
@@ -416,7 +559,7 @@ function chain = buildChain(wsn_env, is_alive)
     end
 end
 
-function [E_residual, node_reports, node_unattempted, report_delays, is_alive, tx_e, rx_e, agg_e, attempts, packets, lost_reports, led] = passToken(curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, wsn_env, succ_matrix, R_bit, T_proc, c, is_alive, ea, led)
+function [E_residual, node_reports, node_unattempted, report_delays, is_alive, tx_e, rx_e, agg_e, attempts, packets, lost_reports, led] = passToken(curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, wsn_env, succ_matrix, is_alive, ea, led)
 % PEGASIS token pass with a per-node energy ledger (led). Behaviour is the original's unless
 % ea.chargeFailedRx: the receiver's radio is on for the whole frame, so a frame lost on the link still
 % costs it E_rx (nothing is fused); a receiver that cannot pay this required reception is unavailable.
@@ -440,10 +583,11 @@ function [E_residual, node_reports, node_unattempted, report_delays, is_alive, t
                 rx_e = E_rx; agg_e = E_agg;
                 led.rxJ(next_hop) = led.rxJ(next_hop) + E_rx; led.aggJ(next_hop) = led.aggJ(next_hop) + E_agg; led.nRx(next_hop) = led.nRx(next_hop) + 1;
                 node_reports(next_hop) = node_reports(next_hop) + reports_carried;
-                hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d / c);
-                report_delays(next_hop) = report_delays(next_hop) + report_delays(curr) + reports_carried * hop_delay;
+                hopSeconds = hop_delay(bits, d, wsn_env);
+                report_delays(next_hop) = report_delays(next_hop) + report_delays(curr) + reports_carried * hopSeconds;
             else
                 % next_hop retains residual energy; cannot afford RX+agg -> operationally dead
+                if ea.auditTrace, led.failure(next_hop,:)=[2,E_residual(next_hop),E_rx+E_agg,reports_carried]; end
                 is_alive(next_hop) = false;
                 lost_reports = reports_carried;
             end
@@ -455,6 +599,7 @@ function [E_residual, node_reports, node_unattempted, report_delays, is_alive, t
                     E_residual(next_hop) = E_residual(next_hop) - E_rx; rx_e = E_rx;
                     led.rxJ(next_hop) = led.rxJ(next_hop) + E_rx; led.nRxFailed(next_hop) = led.nRxFailed(next_hop) + 1;
                 else
+                    if ea.auditTrace, led.failure(next_hop,:)=[5,E_residual(next_hop),E_rx,reports_carried]; end
                     is_alive(next_hop) = false;
                 end
             end
@@ -462,6 +607,7 @@ function [E_residual, node_reports, node_unattempted, report_delays, is_alive, t
         node_reports(curr) = 0; report_delays(curr) = 0;
     else
         % curr retains residual energy; cannot afford TX -> operationally dead
+        if ea.auditTrace, led.failure(curr,:)=[1,E_residual(curr),E_tx,reports_carried]; end
         is_alive(curr) = false;
         lost_reports = reports_carried - node_unattempted(curr);
         node_reports(curr) = node_unattempted(curr); report_delays(curr) = 0;

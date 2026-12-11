@@ -1,74 +1,47 @@
-function [wsn_env, lq_history, success_history] = generate_scenario(seed, cfg, mode)
-% GENERATE_SCENARIO Field, base station, node positions, radio parameters and channel for one seed.
-%   mode 'referenceLayout'  : the full seeded 50-node reference layout - used for regression checks
-%   mode 'stationPositions' : the 10 station nodes of the seeded reference layout (default)
-%   mode 'custom'           : cfg.customX / cfg.customY (metres)
-    if nargin < 3 || isempty(mode), mode = cfg.topology; end
-    rng(seed, 'twister');
+function [env, lq_history, success_history] = generate_scenario(seed, cfg)
+% GENERATE_SCENARIO Synthetic station-order layout and common directed channel.
+% A scenario consumes only its own substreams. No round reseeds the channel.
+    validateattributes(seed, {'numeric'}, {'scalar','integer','nonnegative','finite'});
+    geom = RandStream('mrg32k3a', 'Seed', 0);
+    channel = RandStream('mrg32k3a', 'Seed', 0);
+    geom.Substream = 2*seed + 1;
+    channel.Substream = 2*seed + 2;
 
-    wsn_env.riverLength = 600;
-    wsn_env.riverWidth = 50;
-    wsn_env.BS_X = wsn_env.riverLength;
-    wsn_env.BS_Y = wsn_env.riverWidth / 2;
+    n = cfg.numNodes;
+    env.riverLength = 600;
+    env.riverWidth = 50;
+    env.BS_X = env.riverLength;
+    env.BS_Y = env.riverWidth / 2;
+    env.X = sort(rand(geom, 1, n)) * env.riverLength;
+    env.Y = rand(geom, 1, n) * env.riverWidth;
+    env.numNodes = n;
+    env.topologyMode = 'syntheticStationOrder';
+    env.topologyNote = 'Synthetic random coordinates in station ID order; no geographic claim.';
+    env.initialEnergy = 2.0;
+    env.packetSize = 4000;
+    env.bitRate = 250e3;
+    env.processingDelay = 0.005;
+    env.propagationSpeed = 3e8;
+    env.numRounds = cfg.numRounds;
+    env.budgetHorizonRounds = cfg.budgetHorizonRounds;
+    env.E_elec = 50e-9;
+    env.E_fs = 10e-12;
+    env.E_mp = 0.0013e-12;
+    env.E_DA = 5e-9;
+    env.d0 = sqrt(env.E_fs / env.E_mp);
+    env.topologySeed = seed;
+    env.randomStreams = struct('generator', geom.Type, 'seed', geom.Seed, ...
+        'geometrySubstream', geom.Substream, 'channelSubstream', channel.Substream);
 
-    % Reference-layout draws (fixed order and count, so the station positions do not depend on the mode)
-    X = rand(1, 50) * wsn_env.riverLength;
-    Y = rand(1, 50) * wsn_env.riverWidth;
-    [X, sort_idx] = sort(X);
-    Y = Y(sort_idx);
-    switch mode
-        case 'referenceLayout'
-            wsn_env.topologyNote = 'seeded random reference layout, 50 nodes';
-        case 'stationPositions'
-            X = X(cfg.stationNodeIds); Y = Y(cfg.stationNodeIds);
-            wsn_env.topologyNote = ['SIMULATION ASSUMPTION: positions of reference-layout nodes 4,8,...,48 ' ...
-                'in the seeded 600 m x 50 m layout; relays removed; not geographic coordinates'];
-        case 'custom'
-            X = cfg.customX(:)'; Y = cfg.customY(:)';
-            assert(numel(X) == cfg.numNodes && numel(Y) == cfg.numNodes, 'custom positions must have numNodes entries');
-            wsn_env.topologyNote = 'custom positions from wsn_config';
-        otherwise
-            error('Unknown topology mode %s', mode);
-    end
-    wsn_env.numNodes = numel(X);
-    wsn_env.X = X;
-    wsn_env.Y = Y;
-    wsn_env.topologyMode = mode;
-
-    wsn_env.initialEnergy = 2.0; % 2.0 Joules
-    wsn_env.packetSize = 4000; % bits
-    wsn_env.numRounds = cfg.numRounds;  % simulation horizon (1000 in wsn_config; run_experiment sets 500)
-    wsn_env.budgetHorizonRounds = cfg.budgetHorizonRounds;  % RL energy-planning horizon, fixed (not tied to the run length)
-
-    wsn_env.E_elec = 50e-9;
-    wsn_env.E_fs = 10e-12;
-    wsn_env.E_mp = 0.0013e-12;
-    wsn_env.E_DA = 5e-9;
-    wsn_env.d0 = sqrt(wsn_env.E_fs / wsn_env.E_mp);
-
-    wsn_env.topologySeed = seed;
-
-    numNodes = wsn_env.numNodes;
-    numRounds = wsn_env.numRounds;
-    lq_history = zeros(numNodes, numNodes+1, numRounds);
-    success_history = false(numNodes, numNodes+1, numRounds);
-
-    for r = 1:numRounds
-        rng(seed + r, 'twister');
-        for i = 1:numNodes
-            for j = 1:numNodes
-                if i ~= j
-                    d = sqrt((wsn_env.X(i) - wsn_env.X(j))^2 + (wsn_env.Y(i) - wsn_env.Y(j))^2);
-                    base_lq = 1.0 - (d / (wsn_env.riverLength * 0.8));
-                    noise = 0.3 * (rand() - 0.5);
-                    lq_history(i,j,r) = max(0.1, min(0.95, base_lq + noise));
-                end
-            end
-            d_bs = sqrt((wsn_env.X(i) - wsn_env.BS_X)^2 + (wsn_env.Y(i) - wsn_env.BS_Y)^2);
-            base_lq_bs = 1.0 - (d_bs / (wsn_env.riverLength * 1.2));
-            noise_bs = 0.3 * (rand() - 0.5);
-            lq_history(i, numNodes+1, r) = max(0.1, min(0.95, base_lq_bs + noise_bs));
-        end
-        success_history(:,:,r) = rand(numNodes, numNodes+1) < lq_history(:,:,r);
+    distances = hypot(env.X(:) - [env.X env.BS_X], env.Y(:) - [env.Y env.BS_Y]);
+    prior = 1 - distances ./ [repmat(env.riverLength*0.8, 1, n), env.riverLength*1.2];
+    self = sub2ind([n n+1], 1:n, 1:n);
+    lq_history = zeros(n,n+1,env.numRounds);
+    success_history = false(n,n+1,env.numRounds);
+    for round = 1:env.numRounds
+        probability = max(0.10, min(0.95, prior + 0.30*(rand(channel,n,n+1) - 0.5)));
+        probability(self) = 0;
+        lq_history(:,:,round) = probability;
+        success_history(:,:,round) = rand(channel,n,n+1) < probability;
     end
 end
