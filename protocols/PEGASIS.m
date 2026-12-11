@@ -33,6 +33,7 @@ function res = PEGASIS(wsn_env, lq_history, success_history, seed, app_workload,
     m_externalFailureEnergy = zeros(1, ar);
     m_energyStdDev = zeros(1, ar);
     
+    R_bit = 250e3; T_proc = 0.005; c = 3e8;
     FND = NaN; HND = NaN; LND = NaN;
     
     if ~exist('ea', 'var') || isempty(ea), ea = struct(); end
@@ -146,7 +147,7 @@ function res = PEGASIS(wsn_env, lq_history, success_history, seed, app_workload,
             if is_alive(curr) && is_alive(next_hop)
                 [E_residual, node_reports, node_unattempted, report_delays, is_alive, te, re, ae, att, packets, lost, led] = passToken(...
                     curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, ...
-                    wsn_env, succ_matrix, is_alive, ea, led);
+                    wsn_env, succ_matrix, R_bit, T_proc, c, is_alive, ea, led);
                 tx_e_round=tx_e_round+te; rx_e_round=rx_e_round+re; agg_e_round=agg_e_round+ae;
                 tx_attempts_this_round=tx_attempts_this_round+att; tx_packets_this_round=tx_packets_this_round+packets;
                 lost_this_round=lost_this_round+lost;
@@ -159,7 +160,7 @@ function res = PEGASIS(wsn_env, lq_history, success_history, seed, app_workload,
             if is_alive(curr) && is_alive(next_hop)
                 [E_residual, node_reports, node_unattempted, report_delays, is_alive, te, re, ae, att, packets, lost, led] = passToken(...
                     curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, ...
-                    wsn_env, succ_matrix, is_alive, ea, led);
+                    wsn_env, succ_matrix, R_bit, T_proc, c, is_alive, ea, led);
                 tx_e_round=tx_e_round+te; rx_e_round=rx_e_round+re; agg_e_round=agg_e_round+ae;
                 tx_attempts_this_round=tx_attempts_this_round+att; tx_packets_this_round=tx_packets_this_round+packets;
                 lost_this_round=lost_this_round+lost;
@@ -175,8 +176,7 @@ function res = PEGASIS(wsn_env, lq_history, success_history, seed, app_workload,
                     E_residual(leader) = E_residual(leader) - E_agg;
                     agg_e_round = agg_e_round + E_agg; led.aggJ(leader) = led.aggJ(leader) + E_agg;
                     d_bs = sqrt((wsn_env.X(leader)-wsn_env.BS_X)^2 + (wsn_env.Y(leader)-wsn_env.BS_Y)^2);
-                    bits = wsn_env.packetSize * (1 + ea.reportPreservingPackets * (reports_carried - 1));
-                    E_tx = tx_energy(bits, d_bs, wsn_env);
+                    E_tx = tx_energy(wsn_env.packetSize * (1 + ea.reportPreservingPackets * (reports_carried - 1)), d_bs, wsn_env);
                     if E_residual(leader) >= E_tx
                         E_residual(leader) = E_residual(leader) - E_tx;
                         tx_e_round = tx_e_round + E_tx; tx_packets_this_round = tx_packets_this_round + 1; led.txBSJ(leader) = led.txBSJ(leader) + E_tx; led.nTxBS(leader) = led.nTxBS(leader) + 1;
@@ -185,8 +185,8 @@ function res = PEGASIS(wsn_env, lq_history, success_history, seed, app_workload,
                         led.nBSFail(leader) = led.nBSFail(leader) + ~succ_matrix(leader, numNodes+1);   % counts failed BS frames
                         if succ_matrix(leader, numNodes+1)
                             del_this_round = del_this_round + reports_carried;
-                            hopSeconds = hop_delay(bits, d_bs, wsn_env);
-                            delay_sum_this_round = delay_sum_this_round + report_delays(leader) + reports_carried * hopSeconds;
+                            hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d_bs / c);
+                            delay_sum_this_round = delay_sum_this_round + report_delays(leader) + reports_carried * hop_delay;
                         else
                             lost_this_round = lost_this_round + reports_carried;
                         end
@@ -292,13 +292,21 @@ function res = PEGASIS(wsn_env, lq_history, success_history, seed, app_workload,
     res.totalLostInTransitReports = sum(m_lost(~isnan(m_lost)));
     
     % Metric Definitions (Prompt Section 13)
+    % A. Scheduled PDR: delivered / scheduled
+    res.scheduledPDR = (res.totalDeliveredReports / max(1, res.totalScheduledReports)) * 100;
+    % B. Source-available delivery ratio: delivered / source_available
+    res.sourceAvailableDeliveryRatio = (res.totalDeliveredReports / max(1, res.totalSourceAvailableReports)) * 100;
     % C. Transmission success ratio: delivered / transmitted
     res.transmissionSuccessRatio = (res.totalDeliveredReports / max(1, res.totalTransmittedReports)) * 100;
     
     % Backward compatibility mappings
     res.generatedSourceReports = m_source_avail;
     res.deliveredSourceReports = m_del;
+    m_pdr = m_del ./ max(1, m_source_avail);
+    m_pdr(isnan(m_alive)) = NaN;
+    res.sourceReportPDR = m_pdr;
     res.totalGeneratedReports = res.totalSourceAvailableReports;
+    res.applicationPDR = res.scheduledPDR;
     
     res.averageEndToEndDelay = m_delay;
     res.routingEnergyConsumedThisRound = m_routingEnergy;
@@ -343,7 +351,7 @@ function chain = buildChain(wsn_env, is_alive)
     end
 end
 
-function [E_residual, node_reports, node_unattempted, report_delays, is_alive, tx_e, rx_e, agg_e, attempts, packets, lost_reports, led] = passToken(curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, wsn_env, succ_matrix, is_alive, ea, led)
+function [E_residual, node_reports, node_unattempted, report_delays, is_alive, tx_e, rx_e, agg_e, attempts, packets, lost_reports, led] = passToken(curr, next_hop, E_residual, node_reports, node_unattempted, report_delays, wsn_env, succ_matrix, R_bit, T_proc, c, is_alive, ea, led)
 % PEGASIS token pass with a per-node energy ledger (led). Behaviour is the original's unless
 % ea.chargeFailedRx: the receiver's radio is on for the whole frame, so a frame lost on the link still
 % costs it E_rx (nothing is fused); a receiver that cannot pay this required reception is unavailable.
@@ -367,8 +375,8 @@ function [E_residual, node_reports, node_unattempted, report_delays, is_alive, t
                 rx_e = E_rx; agg_e = E_agg;
                 led.rxJ(next_hop) = led.rxJ(next_hop) + E_rx; led.aggJ(next_hop) = led.aggJ(next_hop) + E_agg; led.nRx(next_hop) = led.nRx(next_hop) + 1;
                 node_reports(next_hop) = node_reports(next_hop) + reports_carried;
-                hopSeconds = hop_delay(bits, d, wsn_env);
-                report_delays(next_hop) = report_delays(next_hop) + report_delays(curr) + reports_carried * hopSeconds;
+                hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d / c);
+                report_delays(next_hop) = report_delays(next_hop) + report_delays(curr) + reports_carried * hop_delay;
             else
                 % next_hop retains residual energy; cannot afford RX+agg -> operationally dead
                 is_alive(next_hop) = false;

@@ -1,14 +1,15 @@
-function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, app_workload, learner, learnerOptions)
+function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, app_workload, learner)
 % Report-preserving energy accounting: a frame carrying m station reports is charged as
 % m packets (radio TX/RX energy for m x packetSize bits), as the per-report delivery metric requires.
-% RL_HYBRID_LEARNERCOMPARISON One causal routing environment for six learners.
-% Call with 'selftest' to run the numerical tests of the inherited learners.
-    if ischar(wsn_env) && strcmp(wsn_env,'selftest'), res = learnerSelfTest(); return; end
+%RL_HYBRID_LEARNERCOMPARISON RL-Hybrid with a selectable learning method.
+% Built on protocols/RL_Hybrid.m. Only the action-value lookup used by action selection and the
+% Q-update call sites are routed through learner functions; environment, candidates, constraints, reward,
+% lifecycle and accounting are unchanged. learner: 'tabularQ' (reproduces RL_Hybrid exactly), 'doubleQ',
+% 'doubleDQN', 'duelingDoubleDQN'. RL_Hybrid_LearnerComparison('selftest') runs the learner unit tests.
+    if ischar(wsn_env) && strcmp(wsn_env, 'selftest'), res = learnerSelfTest(); return; end
     if nargin < 6 || isempty(learner), learner = 'tabularQ'; end
-    if nargin < 7, learnerOptions = struct(); end
-    learnerNames = {'tabularQ','doubleQ','doubleDQN','duelingDoubleDQN','sarsa','sac'};
-    learnerID = find(strcmp(learner,learnerNames));
-    assert(isscalar(learnerID),'Unknown learner %s.',learner);
+    assert(any(strcmp(learner, {'tabularQ','doubleQ','doubleDQN','duelingDoubleDQN'})), 'Unknown learner %s', learner);
+%RL_HYBRID Online tabular Q-learning for cluster assignment and multi-hop routing.
 % Causal information rule: before an action is chosen the agent may use only
 % (a) geometry and the deterministic distance-based link prior of the channel
 % model, (b) the acting node's OWN previously observed link outcomes, (c) the
@@ -27,21 +28,20 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     if nargin < 5 || isempty(app_workload)
         error('RL_Hybrid requires the validated continuous Periyar workload.');
     end
-    % A short run must receive the corresponding workload prefix.
+    % Input guards only (no effect on the algorithm): the 1000-round case keeps the authoritative
+    % workload check; other horizons must use a workload built for the same horizon.
     assert(wsn_env.numNodes == numel(wsn_env.X) && wsn_env.numRounds == app_workload.numRounds, ...
         'RL-Hybrid expects an N-node scenario whose horizon matches the workload.');
     assert(app_workload.totalScheduledReports == wsn_env.numRounds * numel(app_workload.sensing_nodes) && ...
-        app_workload.totalAvailableDataReports + app_workload.totalUnavailableDataReports == app_workload.totalScheduledReports, ...
+        app_workload.totalAvailableDataReports + app_workload.totalUnavailableDataReports == app_workload.totalScheduledReports && ...
+        (wsn_env.numRounds ~= 1000 || (app_workload.totalAvailableDataReports == 9825 && app_workload.totalUnavailableDataReports == 175)), ...
         'Unexpected workload; refusing to run under non-authoritative conditions.');
 
-    % All learners, seeds and purposes have disjoint reproducible substreams.
-    streamStart = 32*seed + 4*(learnerID-1);
-    policyStream = learnerStream(streamStart+1);
+    rng(seed, 'twister');
     n = wsn_env.numNodes; rounds = wsn_env.numRounds; bs = n + 1;
     sensingNodes = app_workload.sensing_nodes(:)';
     assert(all(ismember(sensingNodes, 1:n)) && numel(unique(sensingNodes)) == numel(sensingNodes));
-    assert(size(success_history,1) == n && size(success_history,2) == n+1 ...
-        && size(success_history,3) == rounds, 'Unexpected channel cube dimensions.');
+    assert(isequal(size(success_history), [n n+1 rounds]));
 
     % Fixed hyperparameters across all seeds. Q(s,a) starts unbiased at zero.
     cfg.alpha = 0.10;
@@ -67,7 +67,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
         'causal link-quality estimate qHat, link distance relative to d0, progress toward BS, past observed link success, ' ...
         'candidate forwarding burden, and remaining-hop bin.'];
     cfg.actionDefinition = ['Choose one eligible cluster head for each live sensing source, ' ...
-        'then one eligible strictly-forward next hop for each aggregate packet; action N+1 is BS.'];
+        'then one eligible strictly-forward next hop for each aggregate packet; action 51 is BS.'];
     cfg.rewardWeights = struct('delivery', 2.0, 'failure', 1.0, ...
         'linkQuality', 0.15, 'progress', 0.15, 'relayEnergy', 0.10, ...
         'loadBalance', 0.10, 'energyCost', 0.10, 'hopCost', 0.05);
@@ -75,9 +75,8 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     cfg.rewardDefinition = ['Terminal delivery +2.0; failed/stranded report -1.0; successful relay: ' ...
         '+0.15*qHat +0.15*progress +0.10*relay-energy-fraction + ' ...
         '0.10*(1-normalized forwarding burden) -0.10*min(1,operation energy/0.001J) -0.05 per hop.'];
-    cfg.learningMode = 'online per seed; tabular values are indexed by the owning actor';
-    cfg.seedPolicy = struct('generator','mrg32k3a','seed',1, ...
-        'policySubstream',streamStart+1,'modelSubstream',streamStart+2,'replaySubstream',streamStart+3);
+    cfg.learningMode = 'online per-node tabular learning within each seed; no cross-node Q sharing';
+    cfg.seedPolicy = 'MATLAB twister seeded with the scenario seed';
 
     E = repmat(wsn_env.initialEnergy, 1, n);
     alive = true(1, n);
@@ -86,30 +85,23 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     Q = sparse(cfg.numStates, cfg.numActions*n);
     % ---- learner state (protocol section 3)
     isDQN = any(strcmp(learner, {'doubleDQN','duelingDoubleDQN'})); isDueling = strcmp(learner, 'duelingDoubleDQN');
-    isSarsa = strcmp(learner,'sarsa');
-    isSAC = strcmp(learner,'sac');
-    sarsaTrace = cell(1,rounds);
-    sac = [];
-    sacStats = zeros(rounds,4); sacBatches = zeros(rounds,1);
-    policyEntropySum = zeros(rounds,1); policyChoices = zeros(rounds,1);
-    QA = []; QB = []; coinStream = []; net = []; tnet = [];
-    adamM = struct(); adamV = struct(); dq = [];
+    QA = []; QB = []; coinStream = []; net = []; tnet = []; adamM = []; adamV = []; adamT = 0; dq = [];
     replayStream = []; bufX = []; bufX2 = []; bufA = []; bufR = []; bufTerm = []; bufN = 0; bufPtr = 0;
     gradSteps = 0; targetSyncs = 0; lossSum = zeros(1, rounds); lossCount = zeros(1, rounds); transitions = 0;
     if strcmp(learner, 'doubleQ')
-        QA = Q; QB = Q; coinStream = learnerStream(streamStart+2);
+        QA = Q; QB = Q; coinStream = RandStream('mt19937ar', 'Seed', 600000 + seed);
     end
     if isDQN
-        dq = dqnConfig(n, learnerOptions);
-        net = HybridNetwork.init(dq,isDueling,learnerStream(streamStart+2)); tnet = net;
-        replayStream = learnerStream(streamStart+3);
+        dq = dqnConfig(n);
+        net = dqnInit(dq, isDueling, RandStream('mt19937ar', 'Seed', 700000 + seed)); tnet = net;
+        fnames = fieldnames(net);
+        for fi = 1:numel(fnames), adamM.(fnames{fi}) = zeros(size(net.(fnames{fi}))); adamV.(fnames{fi}) = zeros(size(net.(fnames{fi}))); end
+        replayStream = RandStream('mt19937ar', 'Seed', 800000 + seed);
         bufX = zeros(dq.capacity, dq.nIn, 'single'); bufX2 = zeros(dq.capacity, dq.nIn, 'single');
         bufA = zeros(dq.capacity, 1); bufR = zeros(dq.capacity, 1); bufTerm = false(dq.capacity, 1);
     end
-    if isSAC
-        sac = DiscreteSAC(n,learnerStream(streamStart+2),learnerStream(streamStart+3),learnerOptions);
-    end
     epsilon = cfg.epsilonInitial;
+    neighborRange = Inf; % shared channel model has no hard geographic cutoff
     priorLQ = distancePriorLQ(wsn_env); % geometry-only prior, n x (n+1)
     decisionLog = cell(1, rounds);
 
@@ -144,8 +136,11 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     deliveredReportHopCounts=zeros(1,0);
     forwardingLoadEWMA=zeros(1,n);
 
+    Rbit = 250e3; Tproc = 0.005; c = 3e8;
+    nominalHopDelay = wsn_env.packetSize/Rbit + Tproc + wsn_env.riverLength/c;
+
     for r = 1:rounds
-        energyStart = sum(E); % all physical batteries, including disabled nodes
+        energyStart = sum(E); % all 50 physical batteries, including disabled nodes
         aliveAtStart = alive;
         scheduled(r) = length(sensingNodes);
         obsToday = app_workload.round_obs{r};
@@ -235,7 +230,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                 linkOK = logical(success_history(src,ch,r));
                 logDecision(1, src, ch, reps, ctx, double(linkOK));
                 lq = ctx(1); % causal estimate that was visible at decision time
-                hopDelay = hop_delay(wsn_env.packetSize * reps, d, wsn_env);
+                hopDelay = wsn_env.packetSize/Rbit + Tproc + d/c;
                 if linkOK
                     linkSuccessObservations(src,ch)=linkSuccessObservations(src,ch)+1;
                     eRx = rx_energy(wsn_env.packetSize, wsn_env) * reps;
@@ -261,7 +256,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                             hypot(wsn_env.X(ch)-wsn_env.BS_X,wsn_env.Y(ch)-wsn_env.BS_Y);
                         reward = transitionReward(true,false,lq, eTx+eRx, ...
                             E(ch)/wsn_env.initialEnergy, progress, wsn_env.riverLength, ...
-                            nodeLoad(ch), localMeanLoad);
+                            nodeLoad(ch), localMeanLoad, hopDelay, nominalHopDelay);
                         lrnTerminal(src, chosenState, ch, reward, xMember); recordReward(reward);
                     else
                         routeFailureEnergy(r)=routeFailureEnergy(r)+reps;
@@ -274,7 +269,8 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                         stageLoss(r)=stageLoss(r)+max(0,stranded);
                         clusterReports(ch)=clusterUnattempted(ch);
                         reward=transitionReward(false,false,lq,eTx,0,d, ...
-                            wsn_env.riverLength,nodeLoad(ch),localMeanLoad);
+                            wsn_env.riverLength,nodeLoad(ch),localMeanLoad, ...
+                            hopDelay,nominalHopDelay);
                         lrnTerminal(src, chosenState, ch, reward, xMember); recordReward(reward);
                     end
                 else
@@ -282,7 +278,8 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                     failedStageFrames(r)=failedStageFrames(r)+reps;
                     stageLoss(r)=stageLoss(r)+reps;
                     reward=transitionReward(false,false,lq,eTx,0,d, ...
-                        wsn_env.riverLength,nodeLoad(ch),localMeanLoad);
+                        wsn_env.riverLength,nodeLoad(ch),localMeanLoad, ...
+                        hopDelay,nominalHopDelay);
                     lrnTerminal(src, chosenState, ch, reward, xMember); recordReward(reward);
                 end
             end
@@ -321,17 +318,17 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
             end
             curr=ch; visited=false(1,n); visited(curr)=true;
             visited(clusterMemberNodes{ch})=true;
-            pendingState=0; pendingReward=0; pendingActor=0; pendingNode=0; pendingX=[];
+            pendingState=0; pendingAction=0; pendingReward=0; pendingActor=0; pendingNode=0; pendingX=[]; %#ok<NASGU>
             hops=0; carriedDelay=clusterDelay(ch); routeDone=false;
             while ~routeDone && hops < cfg.maxHops
                 qEst = currentLinkEstimate(); % causal snapshot taken before this hop's decision
-                [cands, cheapestTx] = hybrid_route_candidates(curr, reports, E, alive, visited, ...
-                    wsn_env, qEst, cfg.minimumLinkQuality);
+                cands = routeCandidates(curr,reports,E,alive,visited,wsn_env, ...
+                    qEst,bs,neighborRange);
                 if isempty(cands)
                     fallbackCount(r)=fallbackCount(r)+1;
                     strandedReports = max(0,reports-pendingOwn);
                     stageLoss(r)=stageLoss(r)+strandedReports;
-                    if E(curr)+1e-15 < cheapestTx
+                    if E(curr)+1e-15 < cheapestAllowedTx(curr,visited,alive,wsn_env)
                         % The operation the protocol requires of this node (forwarding
                         % its payload to any strictly-forward live node or the BS) is
                         % unaffordable: same rule as a LEACH/DEEC CH that cannot afford
@@ -351,23 +348,12 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                 [states,~]=candidateStates(curr,cands,E,alive,nodeLoad,wsn_env,qEst,bs, ...
                     linkSuccessObservations,linkAttemptObservations,hops,forwardingLoadEWMA);
                 localMeanLoad=neighborLoadMean(cands,nodeLoad,forwardingLoadEWMA);
-                if isSarsa
-                    % The same epsilon-greedy choice supplies the TD target
-                    % and feeds the transmission below. No second draw.
-                    [nexthop,st,explored,xCur] = selectActionL(states,cands,epsilon,curr);
-                end
                 if pendingState>0
-                    if isSarsa
-                        lrnSarsa(pendingActor,pendingState,pendingNode,pendingReward,curr,st,nexthop);
-                    else
-                        lrnBootstrap(pendingActor,pendingState,pendingNode,pendingReward,pendingX,curr,states,cands);
-                    end
+                    lrnBootstrap(pendingActor, pendingState, pendingNode, pendingReward, pendingX, curr, states, cands);
                     recordReward(pendingReward);
                     pendingState=0;
                 end
-                if ~isSarsa
-                    [nexthop,st,explored,xCur] = selectActionL(states,cands,epsilon,curr);
-                end
+                [nexthop,st,explored,xCur]=selectActionL(states,cands,epsilon,curr);
                 isVisited = nexthop<=n && visited(nexthop);
                 if ~ismember(nexthop,cands) || nexthop==curr || isVisited || ~alive(curr) || (nexthop<=n && ~alive(nexthop))
                     invalidActionCount=invalidActionCount+1;
@@ -383,7 +369,13 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                 if nexthop<=n, relaySelectionsByNode(nexthop)=relaySelectionsByNode(nexthop)+1; end
                 d=distanceTo(curr,nexthop,wsn_env,bs);
                 eTx=tx_energy(wsn_env.packetSize*reports,d,wsn_env);   % RP: m reports = m packets
-                assert(E(curr)+1e-15 >= eTx,'Chosen route cannot pay the TX cost used in its valid-action filter.');
+                if E(curr)+1e-15 < eTx
+                    routeFailureEnergy(r)=routeFailureEnergy(r)+max(0,reports-pendingOwn);
+                    alive(curr)=false; setUnavailable(curr,r,'insufficient_tx_energy');
+                    fallbackCount(r)=fallbackCount(r)+1;
+                    stageLoss(r)=stageLoss(r)+max(0,reports-pendingOwn);
+                    break;
+                end
                 % Pre-decision snapshot (what the agent knew when it chose nexthop).
                 if nexthop==bs, ctxEnergyTarget=NaN; else, ctxEnergyTarget=E(nexthop); end
                 ctx=[qEst(curr,nexthop), priorLQ(curr,nexthop), linkAttemptObservations(curr,nexthop), ...
@@ -398,7 +390,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                     alive(curr)=false; setUnavailable(curr,r,'battery_depleted');
                 end
                 lq=ctx(1); % causal estimate that was visible at decision time
-                hopDelay=hop_delay(wsn_env.packetSize * reports, d, wsn_env);
+                hopDelay=wsn_env.packetSize/Rbit+Tproc+d/c;
                 hops=hops+1;
                 linkAttemptObservations(curr,nexthop)=linkAttemptObservations(curr,nexthop)+1;
                 % Channel outcome is read only now, after the frame was paid for.
@@ -409,7 +401,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                     failedStageFrames(r)=failedStageFrames(r)+1;
                     stageLoss(r)=stageLoss(r)+reports;
                     reward=transitionReward(false,nexthop==bs,lq,eTx,0,d, ...
-                        wsn_env.riverLength,0,localMeanLoad);
+                        wsn_env.riverLength,0,localMeanLoad,hopDelay,nominalHopDelay);
                     lrnTerminal(curr, st, nexthop, reward, xCur); recordReward(reward);
                     routeDone=true;
                 elseif nexthop==bs
@@ -425,7 +417,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                         repmat(hops+1,1,clusterIngressHopReports(ch)) ...
                         repmat(hops,1,ownPathReports)]; %#ok<AGROW>
                     reward=transitionReward(true,true,lq,eTx,1,d, ...
-                        wsn_env.riverLength,0,localMeanLoad);
+                        wsn_env.riverLength,0,localMeanLoad,hopDelay,nominalHopDelay);
                     lrnTerminal(curr, st, nexthop, reward, xCur); recordReward(reward);
                     routeDone=true;
                 else
@@ -446,12 +438,13 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                         end
                         stageLoss(r)=stageLoss(r)+reports;
                         reward=transitionReward(false,false,lq,eTx,0,d, ...
-                            wsn_env.riverLength,nodeLoad(nexthop),localMeanLoad);
+                            wsn_env.riverLength,nodeLoad(nexthop),localMeanLoad, ...
+                            hopDelay,nominalHopDelay);
                         lrnTerminal(curr, st, nexthop, reward, xCur); recordReward(reward);
                         routeDone=true;
                     else
                         successfulStageFrames(r)=successfulStageFrames(r)+1;
-                        E(nexthop)=max(0,E(nexthop)-needed);
+                        E(nexthop)=E(nexthop)-needed;
                         rxExpenditure(r)=rxExpenditure(r)+eRx;
                         aggregationExpenditure(r)=aggregationExpenditure(r)+eAggRelay;
                         rxEnergyByNode(nexthop)=rxEnergyByNode(nexthop)+eRx;
@@ -465,7 +458,8 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                             routeFailureEnergy(r)=routeFailureEnergy(r)+reports;
                             routeDone=true;
                             reward=transitionReward(false,false,lq,eTx+needed,0,d, ...
-                                wsn_env.riverLength,nodeLoad(nexthop),localMeanLoad);
+                                wsn_env.riverLength,nodeLoad(nexthop),localMeanLoad, ...
+                                hopDelay,nominalHopDelay);
                             lrnTerminal(curr, st, nexthop, reward, xCur); recordReward(reward);
                         else
                             carriedDelay=carriedDelay+reports*hopDelay;
@@ -473,8 +467,8 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
                                 hypot(wsn_env.X(nexthop)-wsn_env.BS_X,wsn_env.Y(nexthop)-wsn_env.BS_Y);
                             reward=transitionReward(true,false,lq,eTx+needed, ...
                                 E(nexthop)/wsn_env.initialEnergy,progress,wsn_env.riverLength, ...
-                                nodeLoad(nexthop),localMeanLoad);
-                            pendingState=st; pendingReward=reward;
+                                nodeLoad(nexthop),localMeanLoad,hopDelay,nominalHopDelay);
+                            pendingState=st; pendingAction=nexthop+(curr-1)*cfg.numActions; pendingReward=reward; %#ok<NASGU>
                             pendingActor=curr; pendingNode=nexthop; pendingX=xCur;
                             curr=nexthop; visited(curr)=true;
                         end
@@ -531,52 +525,21 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     fnd=find(aliveCount< n,1,'first'); if isempty(fnd), fnd=NaN; end
     hnd=find(aliveCount<= n/2,1,'first'); if isempty(hnd), hnd=NaN; end
     lnd=find(aliveCount==0,1,'first'); if isempty(lnd), lnd=NaN; end
-
+    cumPDR=100*cumsum(delivered)./cumsum(scheduled);
     assert(abs(sum(txEnergyByNode)-sum(txExpenditure))<1e-10);
     assert(abs(sum(rxEnergyByNode)-sum(rxExpenditure))<1e-10);
     assert(abs(sum(aggEnergyByNode)-sum(aggregationExpenditure))<1e-10);
 
     res=struct();
     res.protocol='RL-Hybrid'; res.seed=seed; res.topologySeed=seed;
-    res.randomStreams=wsn_env.randomStreams;
+    res.channelSeedRule='twister(seed + round), regenerated by generate_scenario';
     res.rlConfig=cfg; res.finalQ=Q;
     res.learner=learner; res.learnerTransitions=transitions;
     if strcmp(learner,'doubleQ'), res.finalQA=QA; res.finalQB=QB; end
-    if isSarsa
-        res.sarsaTrace = vertcat(sarsaTrace{:});
-        res.sarsaTraceColumns = {'round','actor','state','action','nextActor','nextState', ...
-            'nextAction','reward','oldValue','nextValue','updatedValue','roundDecisionRow'};
-    end
-    res.learnerDiagnostics = struct('config',cfg,'transitions',transitions);
     if isDQN
         res.dqnConfig=dq; res.finalNet=net; res.gradientSteps=gradSteps; res.targetSyncs=targetSyncs;
         res.meanLossPerRound=lossSum./max(1,lossCount); res.replayStored=bufN;
-        res.learnerDiagnostics.networkConfig = dq;
-        res.learnerDiagnostics.gradientSteps = gradSteps;
-        res.learnerDiagnostics.targetUpdates = targetSyncs;
-        res.learnerDiagnostics.replayStored = bufN;
-        res.learnerDiagnostics.updatesPerRound = lossCount.';
-        res.learnerDiagnostics.loss = res.meanLossPerRound.';
-        res.learnerDiagnostics.loss(lossCount==0) = NaN;
-    elseif isSAC
-        res.sacConfig = sac.config;
-        res.finalActor = sac.actor; res.finalCritic1 = sac.critic1; res.finalCritic2 = sac.critic2;
-        res.finalTarget1 = sac.target1; res.finalTarget2 = sac.target2;
-        res.gradientSteps = sac.updates;
-        res.learnerDiagnostics.networkConfig = sac.config;
-        res.learnerDiagnostics.gradientSteps = sac.updates;
-        res.learnerDiagnostics.targetUpdates = sac.updates;
-        res.learnerDiagnostics.replayStored = sac.stored;
-        res.learnerDiagnostics.updatesPerRound = sacBatches.';
-        res.learnerDiagnostics.loss = sacStats(:,1:3)./sacBatches;
-        res.learnerDiagnostics.batchEntropy = sacStats(:,4)./sacBatches;
-        res.learnerDiagnostics.policyEntropy = policyEntropySum./policyChoices;
-        res.learnerDiagnostics.lossColumns = {'critic1 half MSE','critic2 half MSE','actor objective'};
     end
-    if isDQN || isSAC
-        res.learnerDiagnostics.policyChoices = policyChoices;
-    end
-    res.resources = learningResources(learner,Q,QA,QB,net,dq,sac);
     res.sensingNodeIds=sensingNodes;
     res.scheduledPerRound=scheduled;
     res.workloadAvailablePerRound=workloadAvailable;
@@ -600,10 +563,6 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     res.qUpdateCountPerRound=qUpdateCount;
     res.explorationActionCountPerRound=explorationCount;
     res.exploitationActionCountPerRound=exploitationCount;
-    if isSAC
-        res.explorationActionCountPerRound(:)=NaN;
-        res.exploitationActionCountPerRound(:)=NaN;
-    end
     res.actionSelectionCounts=actionSelectionCounts;
     res.clusterHeadSelectionCounts=clusterHeadSelectionCounts;
     res.routingFallbackPerRound=fallbackCount;
@@ -631,7 +590,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     res.deliveredDelayTotalPerRound=delayDelivered;
     res.deliveredHopTotalPerRound=deliveredHopTotal;
     res.deliveredHopReportsPerRound=deliveredHopReports;
-
+    res.cumulativeScheduledPDR=cumPDR;
     res.totalScheduledReports=sum(scheduled);
     res.totalWorkloadAvailableReports=sum(workloadAvailable);
     res.totalSourceAvailableReports=sum(sourceAvailable);
@@ -641,7 +600,8 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     res.totalSuccessfulStageFrames=sum(successfulStageFrames);
     res.totalFailedStageFrames=sum(failedStageFrames);
     res.totalUnattemptedReports=sum(unattempted);
-
+    res.applicationPDR=100*sum(delivered)/sum(scheduled);
+    res.sourceAvailableDeliveryRatio=100*sum(delivered)/max(1,sum(sourceAvailable));
     res.energyPerDeliveredReport=sum(res.actualEnergyExpendedPerRound)/max(1,sum(delivered));
     res.FND=fnd; res.HND=hnd; res.LND=lnd;
     res.decisionLog=vertcat(decisionLog{:});
@@ -653,112 +613,90 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     res.wsn_env=wsn_env;
 
     function [action,state,explored,x]=selectActionL(states,candidates,epsilon,actingNode)
+        % Same draws and tie-break as RL_Hybrid's selectAction; only the value lookup is learner-specific.
         if isempty(candidates), error('RL action set unexpectedly empty.'); end
-        x=[];
-        if isDQN || isSAC
-            x=encodeInput(states,candidates,actingNode,n);
-            policyChoices(r)=policyChoices(r)+1;
-        end
-        if isSAC
-            [action,entropy] = sac.choose(x,policyStream);
-            state = states(candidates==action);
-            policyEntropySum(r)=policyEntropySum(r)+entropy;
-            explored = false; % SAC samples a categorical policy, not epsilon-greedy.
-            return;
-        end
-        explored=rand(policyStream)<epsilon;
+        x=[]; if isDQN, x=encodeInput(states,candidates,actingNode,n); end
+        explored=rand()<epsilon;
         if explored
-            Lk=randi(policyStream,length(candidates));
+            Lk=randi(length(candidates));
         else
             Lvalues=actionValues(states,candidates,actingNode,x);
             Lbest=find(abs(Lvalues-max(Lvalues))<1e-12);
-            Lk=Lbest(randi(policyStream,length(Lbest)));
+            Lk=Lbest(randi(length(Lbest)));
         end
         action=candidates(Lk); state=states(Lk);
     end
-    function values=actionValues(states,candidates,actor,x)
-        columns = candidates+(actor-1)*cfg.numActions;
-        entries = sub2ind(size(Q),states,columns);
-        switch learner
-            case {'tabularQ','sarsa'}
-                values = full(Q(entries));
-            case 'doubleQ'
-                values = full(QA(entries)+QB(entries));
-            otherwise
-                allValues = HybridNetwork.forward(net,x,isDueling);
-                values = allValues(candidates);
-        end
-    end
-
-    function lrnTerminal(actor,state,action,rew,x)
-        transitions=transitions+1;
-        col=action+(actor-1)*cfg.numActions;
+    function Lvalues=actionValues(states,candidates,actingNode,x)
+        Lvalues=zeros(1,length(candidates));
         switch learner
             case 'tabularQ'
-                Q=qUpdate(Q,state,col,rew,0,cfg);
-            case 'sarsa'
-                old=full(Q(state,col));
-                Q=qUpdate(Q,state,col,rew,0,cfg);
-                sarsaTrace{r}(end+1,:)=[r actor state action 0 0 0 rew old 0 full(Q(state,col)) 0];
+                for Lj=1:length(candidates), Lvalues(Lj)=Q(states(Lj),candidates(Lj)+(actingNode-1)*cfg.numActions); end
             case 'doubleQ'
-                [QA,QB]=doubleQUpdate(QA,QB,state,col,rew,[],[],rand(coinStream)<0.5,cfg);
+                for Lj=1:length(candidates)
+                    Lidx=candidates(Lj)+(actingNode-1)*cfg.numActions; Lvalues(Lj)=QA(states(Lj),Lidx)+QB(states(Lj),Lidx);
+                end
             otherwise
-                trainNeural(x,action,rew,[],true);
+                LqAll=dqnForward(net,x,isDueling); Lvalues=LqAll(candidates);   % only valid candidates are selectable
         end
     end
-
-    function lrnSarsa(actor,state,action,rew,nextActor,nextState,nextAction)
+    function lrnTerminal(actor,state,actionNode,rew,x)
         transitions=transitions+1;
-        col=action+(actor-1)*cfg.numActions;
-        nextCol=nextAction+(nextActor-1)*cfg.numActions;
-        old=full(Q(state,col));
-        next=full(Q(nextState,nextCol));
-        Q=qUpdate(Q,state,col,rew,next,cfg);
-        row=size(decisionLog{r},1)+1;
-        sarsaTrace{r}(end+1,:)=[r actor state action nextActor nextState nextAction ...
-            rew old next full(Q(state,col)) row];
-    end
-
-    function lrnBootstrap(actor,state,action,rew,x,nextActor,nextStates,nextCands)
-        transitions=transitions+1;
-        col=action+(actor-1)*cfg.numActions;
-        nextCols=nextCands+(nextActor-1)*cfg.numActions;
         switch learner
             case 'tabularQ'
-                values=Q(sub2ind(size(Q),nextStates,nextCols));
-                Q=qUpdate(Q,state,col,rew,max(values),cfg);
+                Q=qUpdate(Q,state,actionNode+(actor-1)*cfg.numActions,rew,0,cfg);
             case 'doubleQ'
-                [QA,QB]=doubleQUpdate(QA,QB,state,col,rew,nextStates,nextCols,rand(coinStream)<0.5,cfg);
+                Lidx=actionNode+(actor-1)*cfg.numActions;
+                if rand(coinStream)<0.5, QA(state,Lidx)=QA(state,Lidx)+cfg.alpha*(rew+cfg.gamma*0-QA(state,Lidx));
+                else, QB(state,Lidx)=QB(state,Lidx)+cfg.alpha*(rew+cfg.gamma*0-QB(state,Lidx)); end
             otherwise
-                trainNeural(x,action,rew,encodeInput(nextStates,nextCands,nextActor,n),false);
+                storeAndTrain(x,actionNode,rew,[],true);
         end
     end
-
-    function trainNeural(x,action,rew,xnext,terminal)
-        if isSAC
-            stats=sac.observe(x,action,rew,xnext,terminal,cfg.gamma);
-            if ~isempty(stats)
-                sacStats(r,:)=sacStats(r,:)+stats;
-                sacBatches(r)=sacBatches(r)+1;
-            end
-            return;
+    function lrnBootstrap(actor,state,actionNode,rew,x,nextActor,nextStates,nextCands)
+        transitions=transitions+1;
+        switch learner
+            case 'tabularQ'
+                LqValues=zeros(size(nextCands));
+                for Lqi=1:numel(nextCands)
+                    LqValues(Lqi)=Q(nextStates(Lqi),nextCands(Lqi)+(nextActor-1)*cfg.numActions);
+                end
+                Q=qUpdate(Q,state,actionNode+(actor-1)*cfg.numActions,rew,max(LqValues),cfg);
+            case 'doubleQ'
+                Lidx=actionNode+(actor-1)*cfg.numActions;
+                LnIdx=nextCands+(nextActor-1)*cfg.numActions; Lqa=zeros(size(nextCands)); Lqb=Lqa;
+                for Lqi=1:numel(nextCands), Lqa(Lqi)=QA(nextStates(Lqi),LnIdx(Lqi)); Lqb(Lqi)=QB(nextStates(Lqi),LnIdx(Lqi)); end
+                if rand(coinStream)<0.5
+                    [~,Lks]=max(Lqa); QA(state,Lidx)=QA(state,Lidx)+cfg.alpha*(rew+cfg.gamma*Lqb(Lks)-QA(state,Lidx));   % select QA, evaluate QB
+                else
+                    [~,Lks]=max(Lqb); QB(state,Lidx)=QB(state,Lidx)+cfg.alpha*(rew+cfg.gamma*Lqa(Lks)-QB(state,Lidx));   % select QB, evaluate QA
+                end
+            otherwise
+                storeAndTrain(x,actionNode,rew,encodeInput(nextStates,nextCands,nextActor,n),false);
         end
+    end
+    function storeAndTrain(x,a,rew,x2,term)
         bufPtr=mod(bufPtr,dq.capacity)+1; bufN=min(bufN+1,dq.capacity);
-        bufX(bufPtr,:)=x; bufA(bufPtr)=action; bufR(bufPtr)=rew; bufTerm(bufPtr)=terminal;
-        if terminal, bufX2(bufPtr,:)=0; else, bufX2(bufPtr,:)=xnext; end
+        bufX(bufPtr,:)=x; bufA(bufPtr)=a; bufR(bufPtr)=rew; bufTerm(bufPtr)=term;
+        if term, bufX2(bufPtr,:)=0; else, bufX2(bufPtr,:)=x2; end
         if bufN<dq.warmup, return; end
-        idx=randi(replayStream,bufN,dq.batch,1);
-        y=ddqnTargets(net,tnet,bufX2(idx,:),bufR(idx),bufTerm(idx),cfg.gamma,isDueling);
-        [q,cache]=HybridNetwork.forward(net,bufX(idx,:),isDueling);
-        pos=sub2ind(size(q),(1:dq.batch)',bufA(idx));
-        err=q(pos)-y;
-        dqValues=zeros(size(q)); dqValues(pos)=max(-dq.huber,min(dq.huber,err))/dq.batch;
-        g=HybridNetwork.backward(net,cache,dqValues,isDueling);
+        Lbi=randi(replayStream,bufN,dq.batch,1);
+        Ly=ddqnTargets(net,tnet,bufX2(Lbi,:),bufR(Lbi),bufTerm(Lbi),cfg.gamma,isDueling);
+        [LQo,Lcache]=dqnForward(net,bufX(Lbi,:),isDueling);
+        Llin=sub2ind(size(LQo),(1:dq.batch)',bufA(Lbi));
+        Lerr=LQo(Llin)-Ly; LdQ=zeros(size(LQo)); LdQ(Llin)=max(-dq.huber,min(dq.huber,Lerr))/dq.batch;
+        Lg=dqnBackward(net,Lcache,LdQ,isDueling); Lgf=fieldnames(Lg);
+        Lnrm=0; for Lgi=1:numel(Lgf), Lnrm=Lnrm+sum(Lg.(Lgf{Lgi})(:).^2); end; Lnrm=sqrt(Lnrm);
+        Lscl=1; if Lnrm>dq.clip, Lscl=dq.clip/Lnrm; end
+        adamT=adamT+1;
+        for Lgi=1:numel(Lgf)
+            Lf=Lgf{Lgi}; Lgg=Lg.(Lf)*Lscl;
+            adamM.(Lf)=dq.beta1*adamM.(Lf)+(1-dq.beta1)*Lgg; adamV.(Lf)=dq.beta2*adamV.(Lf)+(1-dq.beta2)*Lgg.^2;
+            net.(Lf)=net.(Lf)-dq.lr*(adamM.(Lf)/(1-dq.beta1^adamT))./(sqrt(adamV.(Lf)/(1-dq.beta2^adamT))+dq.epsAdam);
+        end
         gradSteps=gradSteps+1;
-        [net,adamM,adamV]=HybridNetwork.adam(net,g,adamM,adamV,gradSteps,dq,dq.lr);
         if mod(gradSteps,dq.targetEvery)==0, tnet=net; targetSyncs=targetSyncs+1; end
-        ae=abs(err); huber=(ae<=dq.huber).*0.5.*err.^2+(ae>dq.huber).*(dq.huber*(ae-0.5*dq.huber));
-        lossSum(r)=lossSum(r)+mean(huber); lossCount(r)=lossCount(r)+1;
+        Lae=abs(Lerr); Lhl=(Lae<=dq.huber).*0.5.*Lerr.^2+(Lae>dq.huber).*(dq.huber*(Lae-0.5*dq.huber));
+        lossSum(r)=lossSum(r)+mean(Lhl); lossCount(r)=lossCount(r)+1;
     end
     function Qh = currentLinkEstimate()
         % Causal link-quality estimate: distance prior combined with the acting
@@ -774,7 +712,6 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     end
     function recordAction(action, explored)
         actionSelectionCounts(action)=actionSelectionCounts(action)+1;
-        if isSAC, return; end
         if explored, explorationCount(r)=explorationCount(r)+1;
         else, exploitationCount(r)=exploitationCount(r)+1; end
     end
@@ -784,7 +721,7 @@ function res = RL_Hybrid_LearnerComparison(wsn_env, ~, success_history, seed, ap
     end
     function setUnavailable(node, roundNow, reason)
         if isnan(firstUnavailableRound(node))
-            firstUnavailableRound(node)=roundNow;
+            firstUnavailableRound(node)=roundNow+1;
             unavailabilityReason{node}=reason;
         end
     end
@@ -801,7 +738,7 @@ end
 
 function state=hybridState(curr,candidate,E,alive,load,env,qEst,bs,linkSuccess,linkAttempts,hops)
     if curr<=env.numNodes, currentEnergy=E(curr)/env.initialEnergy; else, currentEnergy=1; end
-    if candidate==bs, candidateEnergy=1; distance=distanceTo(curr,bs,env,bs); candidateLoad=0;
+    if candidate==bs, candidateEnergy=1; distance=0; candidateLoad=0;
         dCandidateBS=0; linkLQ=qEst(curr,bs);
     elseif candidate==curr
         candidateEnergy=E(candidate)/env.initialEnergy; distance=0; candidateLoad=load(candidate);
@@ -843,8 +780,42 @@ function b=energyBin(ratio)
     if ratio<=0.33, b=1; elseif ratio<=0.66, b=2; else, b=3; end
 end
 
+function [action,state,explored]=selectAction(Q,states,candidates,epsilon,actingNode,numActions)
+    if isempty(candidates), error('RL action set unexpectedly empty.'); end
+    explored=rand()<epsilon;
+    if explored
+        k=randi(length(candidates));
+    else
+        values=zeros(1,length(candidates));
+        for j=1:length(candidates)
+            values(j)=Q(states(j),candidates(j)+(actingNode-1)*numActions);
+        end
+        best=find(abs(values-max(values))<1e-12);
+        k=best(randi(length(best)));
+    end
+    action=candidates(k); state=states(k);
+end
+
+function cands=routeCandidates(curr,reports,E,alive,visited,env,qEst,bs,range)
+    cands=[];
+    dcur=hypot(env.X(curr)-env.BS_X,env.Y(curr)-env.BS_Y);
+    dBS=dcur; eBS=tx_energy(env.packetSize,dBS,env);
+    if qEst(curr,bs)>=0.50 && E(curr)+1e-15>=eBS, cands(end+1)=bs; end
+    for j=1:env.numNodes
+        if j==curr || visited(j) || ~alive(j), continue; end
+        d=hypot(env.X(curr)-env.X(j),env.Y(curr)-env.Y(j));
+        djBS=hypot(env.X(j)-env.BS_X,env.Y(j)-env.BS_Y);
+        if djBS>=dcur || qEst(curr,j)<0.50, continue; end
+        eTx=tx_energy(env.packetSize,d,env);
+        eRx=rx_energy(env.packetSize,env)+env.E_DA*env.packetSize*reports;
+        if E(curr)+1e-15>=eTx && E(j)+1e-15>=eRx
+            cands(end+1)=j; %#ok<AGROW>
+        end
+    end
+end
+
 function reward=transitionReward(success,terminal,qEst,energySpent,relayEnergy, ...
-        distance,riverLength,load,meanLoad)
+        distance,riverLength,load,meanLoad,hopDelay,nominalDelay)
     energyTerm=min(1,max(0,energySpent/1e-3));
     if ~success
         reward=-1.0-0.10*energyTerm; return;
@@ -867,6 +838,19 @@ end
 function d=distanceTo(i,j,env,bs)
     if j==bs, d=hypot(env.X(i)-env.BS_X,env.Y(i)-env.BS_Y);
     else, d=hypot(env.X(i)-env.X(j),env.Y(i)-env.Y(j)); end
+end
+
+function e = cheapestAllowedTx(curr,visited,alive,env)
+    % Cheapest transmission the protocol could require of curr: the BS or any
+    % live, unvisited, strictly-forward node. Link quality and the receiver's
+    % energy are deliberately ignored here: they are not the sender's affordability.
+    dcur = hypot(env.X(curr)-env.BS_X, env.Y(curr)-env.BS_Y);
+    e = tx_energy(env.packetSize, dcur, env);
+    for j = 1:env.numNodes
+        if j==curr || visited(j) || ~alive(j), continue; end
+        if hypot(env.X(j)-env.BS_X, env.Y(j)-env.BS_Y) >= dcur, continue; end
+        e = min(e, tx_energy(env.packetSize, hypot(env.X(curr)-env.X(j), env.Y(curr)-env.Y(j)), env));
+    end
 end
 
 function P = distancePriorLQ(env)
@@ -902,147 +886,97 @@ function x=encodeInput(states,candidates,actingNode,n)
     x(9*A+actingNode)=1;
 end
 
-function dq=dqnConfig(n, overrides)
+function dq=dqnConfig(n)
     dq=struct('nIn',9*(n+1)+n,'nH',128,'nOut',n+1,'lr',1e-3,'beta1',0.9,'beta2',0.999,'epsAdam',1e-8,'clip',10, ...
         'capacity',50000,'batch',32,'warmup',500,'targetEvery',500,'huber',1,'activation','ReLU','optimizer','Adam', ...
         'init','He-uniform weights, zero biases','loss','Huber on taken action');
-    if nargin < 2, return; end
-    for name = fieldnames(overrides)'
-        key = name{1};
-        assert(ismember(key,{'capacity','batch','warmup','targetEvery'}), 'Unknown replay setting %s.', key);
-        validateattributes(overrides.(key),{'numeric'},{'scalar','finite','integer','positive'});
-        dq.(key) = overrides.(key);
+end
+
+function net=dqnInit(dq,dueling,stream)
+    he=@(fi,fo) (rand(stream,fi,fo)*2-1)*sqrt(6/fi);
+    net.W1=he(dq.nIn,dq.nH); net.b1=zeros(1,dq.nH);
+    net.W2=he(dq.nH,dq.nH); net.b2=zeros(1,dq.nH);
+    if dueling
+        net.Wv=he(dq.nH,1); net.bv=0; net.Wa=he(dq.nH,dq.nOut); net.ba=zeros(1,dq.nOut);
+    else
+        net.Wo=he(dq.nH,dq.nOut); net.bo=zeros(1,dq.nOut);
     end
-    assert(dq.batch <= dq.warmup && dq.warmup <= dq.capacity, 'Invalid replay configuration.');
+end
+
+function [Qv,c]=dqnForward(net,X,dueling)
+    X=double(X); z1=X*net.W1+net.b1; h1=max(z1,0); z2=h1*net.W2+net.b2; h2=max(z2,0);
+    nA=numActionsOf(net); M=X(:,8*nA+1:9*nA); cnt=max(1,sum(M,2));
+    if dueling
+        V=h2*net.Wv+net.bv; A=h2*net.Wa+net.ba;
+        Qv=V+A-sum(A.*M,2)./cnt;              % Q = V + (A - mean of A over valid actions)
+    else
+        Qv=h2*net.Wo+net.bo;
+    end
+    c=struct('X',X,'z1',z1,'h1',h1,'z2',z2,'h2',h2,'M',M,'cnt',cnt);
+end
+
+function g=dqnBackward(net,c,dQ,dueling)
+    if dueling
+        dV=sum(dQ,2); dA=dQ-(sum(dQ,2)./c.cnt).*c.M;
+        g.Wv=c.h2'*dV; g.bv=sum(dV,1); g.Wa=c.h2'*dA; g.ba=sum(dA,1);
+        dh2=dV*net.Wv'+dA*net.Wa';
+    else
+        g.Wo=c.h2'*dQ; g.bo=sum(dQ,1); dh2=dQ*net.Wo';
+    end
+    dz2=dh2.*(c.z2>0); g.W2=c.h1'*dz2; g.b2=sum(dz2,1);
+    dz1=(dz2*net.W2').*(c.z1>0); g.W1=c.X'*dz1; g.b1=sum(dz1,1);
 end
 
 function [y,aStar,qOn]=ddqnTargets(net,tnet,X2,rew,term,gamma,dueling)
 % Double-DQN target: select a* with the ONLINE network over valid actions, evaluate it with the TARGET network.
-    qOn = HybridNetwork.forward(net,X2,dueling);
-    nA = numActionsOf(net);
-    mask = X2(:,8*nA+(1:nA)) > 0;
-    live = find(~term(:));
-    assert(all(any(mask(live,:),2)), 'A nonterminal DDQN transition needs a valid next action.');
-    qOn(~mask) = -Inf;
-    aStar = zeros(size(rew(:)));
-    y = rew(:);
-    if isempty(live), return; end
-    [~,best] = max(qOn(live,:),[],2);
-    aStar(live) = best;
-    target = HybridNetwork.forward(tnet,X2(live,:),dueling);
-    q = target(sub2ind(size(target),(1:numel(live))',aStar(live)));
-    y(live) = y(live) + gamma*q;
+    qOn=dqnForward(net,X2,dueling); nA=numActionsOf(net); M=double(X2(:,8*nA+1:9*nA))>0; qOn(~M)=-Inf;
+    [~,aStar]=max(qOn,[],2);
+    qT=dqnForward(tnet,X2,dueling); qa=qT(sub2ind(size(qT),(1:size(qT,1))',aStar));
+    y=rew(:)+gamma*qa.*double(~term(:));
 end
 
 function T=learnerSelfTest()
 % Unit tests for the DQN core (protocol section 5). Pure functions only; no simulation.
-    n=12; dq=dqnConfig(n); A=dq.nOut; maskSlots=8*A+(1:A); T=struct();
-    geometry=struct('numNodes',2,'X',[0 100],'Y',[25 25],'BS_X',600,'BS_Y',25,'initialEnergy',2,'d0',87.7);
-    estimate=0.7*ones(2,3); seen=zeros(2,3);
-    far=hybridState(1,3,[2 2],[true true],[0 0],geometry,estimate,3,seen,seen,0);
-    geometry.X(1)=590;
-    near=hybridState(1,3,[2 2],[true true],[0 0],geometry,estimate,3,seen,seen,0);
-    distanceBin=@(state) 1+mod(floor((state-1)/3^4),3);
-    T.sinkUsesPhysicalDistance=distanceBin(far)==3 && distanceBin(near)==1;
-    eta=struct('alpha',0.1,'gamma',0.9);
-    A0=sparse(2,3); A0(1,1)=0.5; A0(2,2:3)=[2 4];
-    B0=sparse(2,3); B0(2,2:3)=[7 1];
-    q=qUpdate(A0,1,1,1,4,eta);
-    T.tabularQUpdate=abs(q(1,1)-0.91)<1e-12;
-    [qa,qb]=doubleQUpdate(A0,B0,1,1,1,[2 2],[2 3],true,eta);
-    T.doubleQUpdatesSelectedTable=abs(qa(1,1)-0.64)<1e-12 && isequal(qb,B0);
-    [qa,qb]=doubleQUpdate(A0,B0,1,1,1,[2 2],[2 3],false,eta);
-    T.doubleQReversesSelectionAndEvaluation=isequal(qa,A0) && abs(qb(1,1)-0.28)<1e-12;
-    [qa,qb]=doubleQUpdate(A0,B0,1,1,-1,[],[],true,eta);
-    T.doubleQTerminal=abs(qa(1,1)-0.35)<1e-12 && isequal(qb,B0);
+    dq=dqnConfig(50); T=struct();
     % 1. Double-DQN target uses online argmax and target evaluation, over valid actions only
-    net=HybridNetwork.init(dq,false,RandStream('mt19937ar','Seed',1)); tnet=HybridNetwork.init(dq,false,RandStream('mt19937ar','Seed',2));
-    x=zeros(1,dq.nIn,'single'); x(8*A+[3 7 A])=1; x(9*A+5)=1;
-    net.Wo(:)=0; net.bo(:)=0; net.bo([3 7 A 8])=[1 5 2 100];      % online prefers 8 (invalid) then 7
-    tnet.Wo(:)=0; tnet.bo(:)=0; tnet.bo([3 7 A 8])=[9 4 1 50];     % target prefers 3 among valid
+    net=dqnInit(dq,false,RandStream('mt19937ar','Seed',1)); tnet=dqnInit(dq,false,RandStream('mt19937ar','Seed',2));
+    x=zeros(1,dq.nIn,'single'); x(408+[3 7 51])=1; x(459+5)=1;
+    net.Wo(:)=0; net.bo(:)=0; net.bo([3 7 51 20])=[1 5 2 100];      % online prefers 20 (invalid) then 7
+    tnet.Wo(:)=0; tnet.bo(:)=0; tnet.bo([3 7 51 20])=[9 4 1 50];     % target prefers 3 among valid
     [y,aStar]=ddqnTargets(net,tnet,x,0.5,false,0.9,false);
     T.ddqnSelectsOnlineArgmaxOverValid = aStar==7;
     T.ddqnEvaluatesWithTarget = abs(y-(0.5+0.9*4))<1e-12;            % not 0.5+0.9*9 (target max) nor 0.5+0.9*5 (online value)
     T.terminalTargetIsReward = abs(ddqnTargets(net,tnet,zeros(1,dq.nIn,'single'),0.7,true,0.9,false)-0.7)<1e-12;
     % 2. invalid-action mask: an invalid action can never be the target argmax even with the largest value
-    T.invalidActionMasked = ~ismember(aStar,8);
+    T.invalidActionMasked = ~ismember(aStar,20);
     % 3. dueling: separate streams and Q = V + A - mean_valid(A)
-    dn=HybridNetwork.init(dq,true,RandStream('mt19937ar','Seed',3));
+    dn=dqnInit(dq,true,RandStream('mt19937ar','Seed',3));
     T.duelingHasValueStream = isfield(dn,'Wv') && isequal(size(dn.Wv),[dq.nH 1]);
     T.duelingHasAdvantageStream = isfield(dn,'Wa') && isequal(size(dn.Wa),[dq.nH dq.nOut]) && ~isfield(dn,'Wo');
-    X=single(rand(RandStream('mt19937ar','Seed',4),4,dq.nIn)>0.6); [Qd,c]=HybridNetwork.forward(dn,X,true);
-    V=c.h2*dn.Wv+dn.bv; adv=c.h2*dn.Wa+dn.ba; M=double(X(:,maskSlots));
-    T.duelingAggregation = max(abs(Qd-(V+adv-sum(adv.*M,2)./max(1,sum(M,2)))),[],'all')<1e-12;
+    X=single(rand(RandStream('mt19937ar','Seed',4),4,dq.nIn)>0.6); [Qd,c]=dqnForward(dn,X,true);
+    V=c.h2*dn.Wv+dn.bv; A=c.h2*dn.Wa+dn.ba; M=double(X(:,409:459));
+    T.duelingAggregation = max(abs(Qd-(V+A-sum(A.*M,2)./max(1,sum(M,2)))),[],'all')<1e-12;
     % 4. finite-difference gradient checks (both architectures)
     for du=[false true]
-        nt=HybridNetwork.init(dq,du,RandStream('mt19937ar','Seed',5)); Xg=double(rand(RandStream('mt19937ar','Seed',6),3,dq.nIn)>0.5);
+        nt=dqnInit(dq,du,RandStream('mt19937ar','Seed',5)); Xg=double(rand(RandStream('mt19937ar','Seed',6),3,dq.nIn)>0.5);
         W=rand(RandStream('mt19937ar','Seed',7),3,dq.nOut);
-        [~,cc]=HybridNetwork.forward(nt,Xg,du); g=HybridNetwork.backward(nt,cc,W,du); f=fieldnames(nt); worst=0;
+        [~,cc]=dqnForward(nt,Xg,du); g=dqnBackward(nt,cc,W,du); f=fieldnames(nt); worst=0;
         for fi=1:numel(f)
             for t=1:3
                 k=1+mod(t*7919,numel(nt.(f{fi}))); h=1e-6; p=nt; p.(f{fi})(k)=p.(f{fi})(k)+h; m=nt; m.(f{fi})(k)=m.(f{fi})(k)-h;
-                num=(sum(HybridNetwork.forward(p,Xg,du).*W,'all')-sum(HybridNetwork.forward(m,Xg,du).*W,'all'))/(2*h);
+                num=(sum(dqnForward(p,Xg,du).*W,'all')-sum(dqnForward(m,Xg,du).*W,'all'))/(2*h);
                 worst=max(worst,abs(num-g.(f{fi})(k))/max(1,abs(num)));
             end
         end
         if du, T.gradCheckDueling=worst<1e-5; T.gradCheckDuelingErr=worst; else, T.gradCheckDDQN=worst<1e-5; T.gradCheckDDQNErr=worst; end
     end
     % 5. input encoding: bins and validity bits round-trip
-    st=[1+2*3^7 6561]; xe=encodeInput(st,[4 A],9,n);
-    T.encodingRoundTrip = isequal(double(xe(25:32)),[1 0 0 0 0 0 0 0]) && isequal(double(xe(8*(A-1)+(1:8))),ones(1,8)) && ...
-        xe(8*A+4)==1 && xe(9*A)==1 && xe(9*A+9)==1 && nnz(xe(maskSlots))==2;
+    st=[1+2*3^7 6561]; xe=encodeInput(st,[4 51],9,50);
+    T.encodingRoundTrip = isequal(double(xe(25:32)),[1 0 0 0 0 0 0 0]) && isequal(double(xe(401:408)),ones(1,8)) && ...
+        xe(412)==1 && xe(459)==1 && xe(468)==1 && nnz(xe(409:459))==2;
 end
 
 function A=numActionsOf(net)
+% number of action slots (n+1); 51 for a 50-node network
     if isfield(net,'ba'), A=numel(net.ba); else, A=numel(net.bo); end
-end
-
-function [QA,QB]=doubleQUpdate(QA,QB,state,col,rew,nextStates,nextCols,updateA,cfg)
-    if updateA
-        choose=QA; evaluate=QB;
-    else
-        choose=QB; evaluate=QA;
-    end
-    next=0;
-    if ~isempty(nextCols)
-        idx=sub2ind(size(QA),nextStates,nextCols);
-        [~,best]=max(choose(idx));
-        next=evaluate(idx(best));
-    end
-    choose=qUpdate(choose,state,col,rew,next,cfg);
-    if updateA, QA=choose; else, QB=choose; end
-end
-
-function stream=learnerStream(substream)
-    stream=RandStream('mrg32k3a','Seed',1);
-    stream.Substream=substream;
-end
-
-function res=learningResources(learner,Q,QA,QB,net,dq,sac)
-    res=struct('tableSlots',0,'trainableParameters',0,'policyBytes',0, ...
-        'trainingModelBytes',0,'replayBytes',0,'nonzeroTableEntries',0);
-    if strcmp(learner,'sac')
-        perNet=HybridNetwork.count(sac.actor);
-        res.trainableParameters=3*perNet;
-        res.policyBytes=8*perNet;
-        res.trainingModelBytes=8*11*perNet; % actor, critics, targets, Adam first/second moments
-        res.replayBytes=sac.config.capacity*(8*sac.config.nIn+17);
-    elseif ~isempty(net)
-        res.trainableParameters=HybridNetwork.count(net);
-        res.policyBytes=8*res.trainableParameters;
-        res.trainingModelBytes=4*res.policyBytes;
-        res.replayBytes=dq.capacity*(8*dq.nIn+17); % two single rows, two doubles, one logical
-    elseif strcmp(learner,'doubleQ')
-        mem=whos('QA','QB');
-        res.tableSlots=numel(QA)+numel(QB);
-        res.nonzeroTableEntries=nnz(QA)+nnz(QB);
-        res.policyBytes=sum([mem.bytes]);
-        res.trainingModelBytes=res.policyBytes;
-    else
-        mem=whos('Q');
-        res.tableSlots=numel(Q);
-        res.nonzeroTableEntries=nnz(Q);
-        res.policyBytes=mem.bytes;
-        res.trainingModelBytes=res.policyBytes;
-    end
 end

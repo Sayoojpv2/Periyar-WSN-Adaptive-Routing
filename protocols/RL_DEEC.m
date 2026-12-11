@@ -62,6 +62,7 @@ function results = RL_DEEC(wsn_env, ~, success_history, seed, app_workload, rl_m
     G = true(1, numNodes);
     m_chCount = zeros(1, ar);
     
+    R_bit = 250e3; T_proc = 0.005; c = 3e8;
     FND = NaN; HND = NaN; LND = NaN;
     
     for r = 1:ar
@@ -221,12 +222,9 @@ function results = RL_DEEC(wsn_env, ~, success_history, seed, app_workload, rl_m
         % Member Phase
         for i = 1:numNodes
             if is_alive(i) && ~is_CH(i) && node_reports(i) > 0
-                liveHeads = ch_idx(is_alive(ch_idx) & E_residual(ch_idx)>0);
-                % No reassignment outside the elected set. With no surviving
-                % head, the generated source reports remain unattempted.
-                if isempty(liveHeads), continue; end
-                min_d = inf; best_ch = liveHeads(1);
-                for ch = liveHeads
+                min_d = inf; best_ch = ch_idx(1);
+                for j = 1:length(ch_idx)
+                    ch = ch_idx(j);
                     d = sqrt((wsn_env.X(i)-wsn_env.X(ch))^2 + (wsn_env.Y(i)-wsn_env.Y(ch))^2);
                     if d < min_d
                         min_d = d; best_ch = ch;
@@ -247,8 +245,8 @@ function results = RL_DEEC(wsn_env, ~, success_history, seed, app_workload, rl_m
                             E_residual(best_ch) = E_residual(best_ch) - E_rx;
                             rx_e_round = rx_e_round + E_rx;
                             node_reports(best_ch) = node_reports(best_ch) + reps_i;
-                            hopSeconds = hop_delay(wsn_env.packetSize * reps_i, d, wsn_env);
-                            report_delays(best_ch) = report_delays(best_ch) + reps_i * hopSeconds;
+                            hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d / c);
+                            report_delays(best_ch) = report_delays(best_ch) + reps_i * hop_delay;
                         else
                             % CH unable to afford reception: retains energy, operationally dead
                             is_alive(best_ch) = false;
@@ -296,8 +294,8 @@ function results = RL_DEEC(wsn_env, ~, success_history, seed, app_workload, rl_m
                             node_unattempted(i) = 0;
                             if succ_matrix(i, numNodes+1)
                                 del_this_round = del_this_round + reports_carried;
-                                hopSeconds = hop_delay(wsn_env.packetSize * reports_carried, d_bs, wsn_env);
-                                delay_sum_this_round = delay_sum_this_round + report_delays(i) + reports_carried * hopSeconds;
+                                hop_delay = (wsn_env.packetSize / R_bit) + T_proc + (d_bs / c);
+                                delay_sum_this_round = delay_sum_this_round + report_delays(i) + reports_carried * hop_delay;
                             else
                                 lost_this_round = lost_this_round + reports_carried;
                             end
@@ -403,13 +401,21 @@ function results = RL_DEEC(wsn_env, ~, success_history, seed, app_workload, rl_m
     results.totalLostInTransitReports = sum(m_lost(~isnan(m_lost)));
     
     % Metric Definitions (Prompt Section 13)
+    % A. Scheduled PDR: delivered / scheduled
+    results.scheduledPDR = (results.totalDeliveredReports / max(1, results.totalScheduledReports)) * 100;
+    % B. Source-available delivery ratio: delivered / source_available
+    results.sourceAvailableDeliveryRatio = (results.totalDeliveredReports / max(1, results.totalSourceAvailableReports)) * 100;
     % C. Transmission success ratio: delivered / transmitted
     results.transmissionSuccessRatio = (results.totalDeliveredReports / max(1, results.totalTransmittedReports)) * 100;
     
     % Backward compatibility mappings
     results.generatedSourceReports = m_source_avail;
     results.deliveredSourceReports = m_del;
+    m_pdr = m_del ./ max(1, m_source_avail);
+    m_pdr(isnan(m_alive)) = NaN;
+    results.sourceReportPDR = m_pdr;
     results.totalGeneratedReports = results.totalSourceAvailableReports;
+    results.applicationPDR = results.scheduledPDR;
     
     results.averageEndToEndDelay = m_delay;
     results.routingEnergyConsumedThisRound = m_routingEnergy;
